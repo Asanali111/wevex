@@ -276,3 +276,127 @@ def test_sync_merges_existing_cursor_config(tmp_path: Path, monkeypatch) -> None
     # Both entries should be present
     assert "other-tool" in data["mcpServers"]
     assert "wevex" in data["mcpServers"]
+
+
+# ---------------------------------------------------------------------------
+# Security: token-bearing client configs must be kept out of git
+# ---------------------------------------------------------------------------
+
+def _git_repo(tmp_path: Path) -> Path:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / ".git").mkdir()
+    return repo
+
+
+def test_sync_excludes_token_bearing_config_from_git(tmp_path: Path, monkeypatch) -> None:
+    """A project-scoped config carries the bearer token and lives in the repo;
+    sync must add it to .git/info/exclude so it can't be committed."""
+    from wevex.sync import sync_all
+    from wevex import connections as conns
+    monkeypatch.setattr(conns, "CONNECTIONS_PATH", tmp_path / "connections.json")
+    repo = _git_repo(tmp_path)
+
+    sync_all(
+        daemon_url="http://127.0.0.1:8765",
+        bearer_token="supersecret-token",
+        scope_handle="project:test",
+        repo_path=repo,
+        agents_md_content="# AGENTS.md\nno secret here",
+        client_ids=["cursor"],
+    )
+
+    exclude = (repo / ".git" / "info" / "exclude").read_text()
+    assert ".cursor/mcp.json" in exclude.splitlines()
+    # The token really is in the config (so excluding it actually matters)…
+    assert "supersecret-token" in (repo / ".cursor" / "mcp.json").read_text()
+    # …but never in a committable file.
+    assert "supersecret-token" not in (repo / "AGENTS.md").read_text()
+    assert "supersecret-token" not in (repo / "CLAUDE.md").read_text()
+
+
+def test_sync_does_not_exclude_agents_md(tmp_path: Path, monkeypatch) -> None:
+    """AGENTS.md / CLAUDE.md carry no secret and are meant to be committed —
+    they must NOT be added to the exclude file."""
+    from wevex.sync import sync_all
+    from wevex import connections as conns
+    monkeypatch.setattr(conns, "CONNECTIONS_PATH", tmp_path / "connections.json")
+    repo = _git_repo(tmp_path)
+
+    sync_all(
+        daemon_url="http://127.0.0.1:8765", bearer_token="tok",
+        scope_handle="project:test", repo_path=repo,
+        agents_md_content="# AGENTS.md", client_ids=["cursor"],
+    )
+    exclude_lines = (repo / ".git" / "info" / "exclude").read_text().splitlines()
+    assert "AGENTS.md" not in exclude_lines
+    assert "CLAUDE.md" not in exclude_lines
+
+
+def test_sync_exclude_is_idempotent(tmp_path: Path, monkeypatch) -> None:
+    """Re-running sync must not duplicate exclude entries."""
+    from wevex.sync import sync_all
+    from wevex import connections as conns
+    monkeypatch.setattr(conns, "CONNECTIONS_PATH", tmp_path / "connections.json")
+    repo = _git_repo(tmp_path)
+
+    for _ in range(3):
+        sync_all(
+            daemon_url="http://127.0.0.1:8765", bearer_token="tok",
+            scope_handle="project:test", repo_path=repo, client_ids=["cursor"],
+        )
+    lines = (repo / ".git" / "info" / "exclude").read_text().splitlines()
+    assert lines.count(".cursor/mcp.json") == 1
+
+
+def test_exclude_preserves_existing_content(tmp_path: Path, monkeypatch) -> None:
+    from wevex.sync import sync_all
+    from wevex import connections as conns
+    monkeypatch.setattr(conns, "CONNECTIONS_PATH", tmp_path / "connections.json")
+    repo = _git_repo(tmp_path)
+    info = repo / ".git" / "info"
+    info.mkdir(parents=True)
+    (info / "exclude").write_text("*.log\nbuild/\n")
+
+    sync_all(
+        daemon_url="http://127.0.0.1:8765", bearer_token="tok",
+        scope_handle="project:test", repo_path=repo, client_ids=["cursor"],
+    )
+    lines = (info / "exclude").read_text().splitlines()
+    assert "*.log" in lines and "build/" in lines  # user content untouched
+    assert ".cursor/mcp.json" in lines
+
+
+def test_exclude_skips_worktree_with_visible_note(tmp_path: Path, monkeypatch) -> None:
+    """When .git is a file (worktree/submodule), we can't safely locate
+    info/exclude — skip, but surface a note telling the user to gitignore
+    manually rather than silently leaving the token committable."""
+    from wevex.sync import sync_all, SyncResult, _exclude_from_git
+    from wevex import connections as conns
+    monkeypatch.setattr(conns, "CONNECTIONS_PATH", tmp_path / "connections.json")
+    repo = tmp_path / "wt"
+    repo.mkdir()
+    (repo / ".git").write_text("gitdir: /somewhere/else\n")  # worktree gitfile
+
+    result = SyncResult()
+    _exclude_from_git(repo, [".cursor/mcp.json"], result)
+    assert any("git-exclude" in s and ".cursor/mcp.json" in s for s in result.skipped)
+
+
+def test_global_client_config_not_excluded(tmp_path: Path, monkeypatch) -> None:
+    """A global client writes outside the repo (~/...), so its path can't be
+    made repo-relative and must never reach the exclude file."""
+    from wevex.sync import sync_all
+    from wevex import connections as conns
+    monkeypatch.setattr(conns, "CONNECTIONS_PATH", tmp_path / "connections.json")
+    # Redirect home so gemini_cli writes into the sandbox, not the real ~/.
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path / "home"))
+    repo = _git_repo(tmp_path)
+
+    sync_all(
+        daemon_url="http://127.0.0.1:8765", bearer_token="tok",
+        scope_handle="project:test", repo_path=repo, client_ids=["gemini_cli"],
+    )
+    exclude = repo / ".git" / "info" / "exclude"
+    # gemini_cli is global → no in-repo secret → exclude file never created.
+    assert not exclude.exists()

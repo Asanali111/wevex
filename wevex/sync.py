@@ -73,6 +73,11 @@ def sync_all(
     if client_ids is None:
         client_ids = conns.get_connected_ids()
 
+    # Project-scoped configs embed the bearer token in plaintext and live
+    # INSIDE the repo, so we must keep them out of git. Collect their repo-
+    # relative paths as we write them, then add them to .git/info/exclude.
+    secrets_in_repo: list[str] = []
+
     for cid in client_ids:
         client = clients_mod.get_client(cid)
         if client is None:
@@ -83,10 +88,23 @@ def sync_all(
             for p in paths:
                 result.ok(client.display_name, p)
             conns.mark_connected(cid, paths)
+            if client.config_scope == "project":
+                for p in paths:
+                    try:
+                        rel = Path(p).relative_to(repo)
+                    except ValueError:
+                        continue  # path outside the repo — not a commit risk
+                    secrets_in_repo.append(str(rel))
         except Exception as e:
             result.err(client.display_name, str(e))
 
+    # ---- protect token-bearing configs from `git commit` ----
+    if secrets_in_repo:
+        _exclude_from_git(repo, secrets_in_repo, result)
+
     # ---- AGENTS.md (universal) ----
+    # AGENTS.md / CLAUDE.md carry NO secret (endpoint URL + instructions only),
+    # so they are intentionally committable and NOT excluded.
     if agents_md_content:
         _write_agents_md(repo, agents_md_content, result)
 
@@ -94,6 +112,59 @@ def sync_all(
     _write_claude_md(repo, result)
 
     return result
+
+
+# Marker for the Wevex-managed block in .git/info/exclude. Stable string so the
+# block is found + extended in place rather than re-appended on every sync.
+_GIT_EXCLUDE_MARKER = (
+    "# --- Wevex (auto) --- client MCP configs embed a bearer token; never commit"
+)
+
+
+def _exclude_from_git(repo: Path, rel_paths: list[str], result: SyncResult) -> None:
+    """Add ``rel_paths`` to ``.git/info/exclude`` so token-bearing client
+    configs can't be accidentally committed.
+
+    Uses ``.git/info/exclude`` (local + untracked) rather than ``.gitignore``
+    on purpose: it protects the user without modifying a tracked file they may
+    share with their team. Idempotent — paths already present are not
+    duplicated.
+
+    Only handles a regular repo where ``.git`` is a directory. For worktrees /
+    submodules (``.git`` is a gitfile pointing elsewhere) we skip rather than
+    risk writing to the wrong location; the token is still on disk locally,
+    just not auto-excluded. Surfaced as a skip so it's visible, not silent.
+    """
+    git_dir = repo / ".git"
+    if not git_dir.is_dir():
+        result.skip(
+            "git-exclude",
+            "worktree/submodule .git is not a directory — add these to "
+            f".gitignore manually: {', '.join(sorted(set(rel_paths)))}",
+        )
+        return
+
+    exclude_file = git_dir / "info" / "exclude"
+    existing = exclude_file.read_text() if exclude_file.exists() else ""
+    present = set(existing.splitlines())
+
+    to_add = [p for p in dict.fromkeys(rel_paths) if p not in present]
+    if not to_add:
+        return  # everything already excluded — idempotent no-op
+
+    block: list[str] = []
+    if _GIT_EXCLUDE_MARKER not in present:
+        block.append(_GIT_EXCLUDE_MARKER)
+    block.extend(to_add)
+
+    new_content = existing
+    if new_content and not new_content.endswith("\n"):
+        new_content += "\n"
+    new_content += "\n".join(block) + "\n"
+
+    exclude_file.parent.mkdir(parents=True, exist_ok=True)
+    exclude_file.write_text(new_content)
+    result.ok("git-exclude", str(exclude_file))
 
 
 def disconnect_client(client_id: str) -> list[str]:
