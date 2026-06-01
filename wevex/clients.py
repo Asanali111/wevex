@@ -1409,6 +1409,13 @@ class ZedClient(BaseClient):
         path = repo / ".zed" / "settings.json"
         data = _read_json_or_raise(path, "Zed")
         servers = data.setdefault("context_servers", {})
+        # --allow-http is REQUIRED: mcp-remote rejects the plain-http loopback
+        # daemon without it. The bearer goes in `env` (not args) and is
+        # referenced as ${WEVEX_AUTH_HEADER}; mcp-remote expands it from the
+        # process env. This dodges the Cursor/Claude-Desktop-on-Windows bug
+        # where spaces inside `args` get mangled. Both forms were verified live
+        # against the daemon (StreamableHTTP connect, no 401); the env form is
+        # the Windows-safe one.
         servers["wevex"] = {
             "source": "custom",
             "command": "npx",
@@ -1416,10 +1423,11 @@ class ZedClient(BaseClient):
                 "-y",
                 "mcp-remote",
                 mcp_url,
+                "--allow-http",
                 "--header",
-                f"Authorization:Bearer {bearer_token}",
+                "Authorization:${WEVEX_AUTH_HEADER}",
             ],
-            "env": {},
+            "env": {"WEVEX_AUTH_HEADER": f"Bearer {bearer_token}"},
         }
         _write_json(path, data)
         return [str(path)]
@@ -1432,6 +1440,78 @@ class ZedClient(BaseClient):
             recorded_paths or [],
             ["context_servers"],
             default_paths=[Path.cwd() / ".zed" / "settings.json"],
+        )
+
+
+# ---------------------------------------------------------------------------
+# Claude Desktop (Anthropic's desktop app — stdio MCP via the mcp-remote bridge)
+# ---------------------------------------------------------------------------
+
+def _claude_desktop_config_path() -> Path:
+    """Claude Desktop's MCP config file.
+
+    macOS:   ~/Library/Application Support/Claude/claude_desktop_config.json
+    Windows: %APPDATA%/Claude/claude_desktop_config.json
+    Linux has no official Claude Desktop; fall back to an XDG-ish path so the
+    adapter at least targets one location on community builds.
+    """
+    if _is_macos():
+        return (
+            Path.home() / "Library" / "Application Support" / "Claude"
+            / "claude_desktop_config.json"
+        )
+    win = _appdata_dir("Claude")
+    if win is not None:
+        return win / "claude_desktop_config.json"
+    return Path.home() / ".config" / "Claude" / "claude_desktop_config.json"
+
+
+class ClaudeDesktopClient(BaseClient):
+    id = "claude_desktop"
+    display_name = "Claude Desktop"
+    description = "Anthropic's desktop app (stdio MCP via the mcp-remote bridge)"
+    config_scope = "global"  # one config file per machine
+
+    def detect(self) -> tuple[bool, str]:
+        candidates = [_claude_desktop_config_path().parent]
+        if _is_macos():
+            candidates.append(Path("/Applications/Claude.app"))
+        return _detect_path(*candidates)
+
+    def connect(self, mcp_url, bearer_token, scope_handle, repo) -> list[str]:
+        # claude_desktop_config.json speaks stdio only. Claude Desktop's remote
+        # "custom connectors" route through Anthropic's cloud and therefore
+        # CANNOT reach a 127.0.0.1 daemon — so we bridge with `npx mcp-remote`
+        # (needs Node/npx on PATH). --allow-http is required for the plain-http
+        # loopback URL; the bearer lives in `env` and is referenced as
+        # ${WEVEX_AUTH_HEADER} to dodge the Windows space-in-args bug. Verified
+        # live against the daemon (StreamableHTTP connect, no 401).
+        #
+        # Shared global file — _read_json_or_raise refuses to clobber a corrupt
+        # one rather than resetting the user's other MCP servers.
+        path = _claude_desktop_config_path()
+        data = _read_json_or_raise(path, "Claude Desktop")
+        servers = data.setdefault("mcpServers", {})
+        servers["wevex"] = {
+            "command": "npx",
+            "args": [
+                "-y",
+                "mcp-remote",
+                mcp_url,
+                "--allow-http",
+                "--header",
+                "Authorization:${WEVEX_AUTH_HEADER}",
+            ],
+            "env": {"WEVEX_AUTH_HEADER": f"Bearer {bearer_token}"},
+        }
+        _write_json(path, data)
+        return [str(path)]
+
+    def disconnect(self, recorded_paths=None) -> list[str]:
+        return _remove_wevex_from_json(
+            recorded_paths or [],
+            ["mcpServers"],
+            default_paths=[_claude_desktop_config_path()],
         )
 
 
@@ -1460,6 +1540,7 @@ ALL_CLIENTS: list[BaseClient] = [
     AmazonQClient(),
     WarpClient(),
     ZedClient(),
+    ClaudeDesktopClient(),
 ]
 
 

@@ -18,7 +18,7 @@ One local daemon. Every coding client connects via MCP (or AGENTS.md for non-MCP
 
 ```
   Claude Code  Cursor  Windsurf  Kiro  Codex  Hermes  Goose  Crush  gptme
-  Cline  Roo Code  JetBrains Junie  Amazon Q  Warp  Zed
+  Cline  Roo Code  JetBrains Junie  Amazon Q  Warp  Zed  Claude Desktop
        │           │        │      │      │       │       │      │      │
        └──────────── MCP Streamable HTTP (127.0.0.1:8765/mcp) ─────────┘
   Continue.dev  Antigravity  VS Code / Copilot  opencode  (+ more via wevex connect)
@@ -90,7 +90,8 @@ connect once per machine; **project** clients write into the repo, so they're
 | JetBrains Junie | `.junie/mcp/mcp.json` | project | AI agent for IntelliJ/PyCharm/… |
 | Amazon Q | `.amazonq/mcp.json` | project | `type: "http"`; remote auth may need OAuth |
 | Warp | `.warp/.mcp.json` | project | Requires in-app approval to activate |
-| Zed | `.zed/settings.json` | project | `context_servers` via `npx mcp-remote` bridge (needs Node) |
+| Zed | `.zed/settings.json` | project | `context_servers` via `npx mcp-remote --allow-http` bridge (needs Node) |
+| Claude Desktop | `~/Library/Application Support/Claude/claude_desktop_config.json` | global | Anthropic's desktop app; `npx mcp-remote` stdio bridge (needs Node) |
 | Antigravity | `~/.gemini/antigravity/mcp_config.json` | global | Google's Gemini CLI replacement |
 | Hermes | `~/.hermes/config.yaml` + `~/.hermes/.env` | global | Nous Research; token in env var |
 | Goose | `~/.config/goose/config.yaml` | global | Block; `streamable_http` transport |
@@ -130,7 +131,7 @@ again on first login in that case.
 | 2. Daemon | Install + start a background service (auto-relocates the venv to `~/.wevex/venv` if needed for macOS TCC) |
 | 3. Scope | Auto-detect from git remote (`git@github.com:user/repo.git` → `project:repo`) or cwd name |
 | 4. Hooks | Drop `.claude/settings.json` + `.cursor/rules/wevex.mdc` + `.wevex/scope` so every LLM auto-recalls and auto-remembers |
-| 5. Connect | Auto-connect every detected client on first run (Claude Code, Cursor, Windsurf, Kiro, Codex, Cline, Roo Code, JetBrains Junie, Amazon Q, Warp, Zed, Hermes, Goose, Crush, gptme, Continue.dev, Antigravity, VS Code / Copilot, opencode, Gemini CLI) + AGENTS.md + CLAUDE.md. Project-scoped configs are added to `.git/info/exclude` so the embedded token never gets committed |
+| 5. Connect | Auto-connect every detected client on first run (Claude Code, Cursor, Windsurf, Kiro, Codex, Cline, Roo Code, JetBrains Junie, Amazon Q, Warp, Zed, Hermes, Goose, Crush, gptme, Continue.dev, Antigravity, VS Code / Copilot, opencode, Gemini CLI, Claude Desktop) + AGENTS.md + CLAUDE.md. Project-scoped configs are added to `.git/info/exclude` so the embedded token never gets committed |
 | 6. Ingest | Index the codebase for semantic search — incremental, free re-runs |
 | 7. Watcher | Spawn a session-scoped subprocess that re-ingests changed files within ~2 seconds. Survives terminal close; dies on logout (re-spawned by next `wevex up`) |
 

@@ -57,7 +57,7 @@ class TestDetectAll:
         # a developer machine that happens to have those apps installed — the
         # fake_home fixture cannot intercept non-home absolute paths. Skip those
         # entries so the test remains meaningful on real developer machines.
-        ABSOLUTE_PATH_CLIENTS = {"windsurf", "cursor", "vscode", "zed", "warp"}
+        ABSOLUTE_PATH_CLIENTS = {"windsurf", "cursor", "vscode", "zed", "warp", "claude_desktop"}
         out = clients_mod.detect_all()
         for entry in out:
             if entry["id"] in ABSOLUTE_PATH_CLIENTS:
@@ -1016,8 +1016,16 @@ class TestZedClient:
         assert entry["command"] == "npx"
         assert "mcp-remote" in entry["args"]
         assert "http://x/mcp" in entry["args"]
-        # Bearer token passed via --header as a single arg (no shell splitting).
-        assert "Authorization:Bearer tok" in entry["args"]
+        # --allow-http is REQUIRED for the plain-http loopback daemon (verified
+        # live: mcp-remote rejects http:// without it).
+        assert "--allow-http" in entry["args"]
+        # Bearer goes in env, referenced as ${WEVEX_AUTH_HEADER} — NOT inline in
+        # args (dodges the Windows space-in-args mangling bug).
+        assert "Authorization:${WEVEX_AUTH_HEADER}" in entry["args"]
+        assert entry["env"]["WEVEX_AUTH_HEADER"] == "Bearer tok"
+        assert not any("Bearer tok" in a for a in entry["args"]), (
+            "bearer must not be inline in args — Windows mangles spaces there"
+        )
 
     def test_connect_preserves_other_context_servers(self, fake_home, repo):
         cfg = repo / ".zed" / "settings.json"
@@ -1069,6 +1077,65 @@ class TestZedClient:
 
 
 # ---------------------------------------------------------------------------
+# Claude Desktop (stdio MCP via the mcp-remote bridge)
+# ---------------------------------------------------------------------------
+
+class TestClaudeDesktopClient:
+    def test_connect_writes_bridge_config(self, fake_home, repo):
+        client = clients_mod.ClaudeDesktopClient()
+        paths = client.connect("http://x/mcp", "tok", "project:p", repo)
+        # Same helper the client uses → path assertion holds cross-platform.
+        cfg = clients_mod._claude_desktop_config_path()
+        assert cfg.exists() and str(cfg) in paths
+        entry = json.loads(cfg.read_text())["mcpServers"]["wevex"]
+        assert entry["command"] == "npx"
+        assert "mcp-remote" in entry["args"]
+        assert "http://x/mcp" in entry["args"]
+        assert "--allow-http" in entry["args"]
+        assert "Authorization:${WEVEX_AUTH_HEADER}" in entry["args"]
+        assert entry["env"]["WEVEX_AUTH_HEADER"] == "Bearer tok"
+        # Token never inline in args (Windows space-mangling guard).
+        assert not any("Bearer tok" in a for a in entry["args"])
+
+    def test_connect_is_global_not_repo_relative(self, fake_home, repo):
+        clients_mod.ClaudeDesktopClient().connect("http://x/mcp", "tok", "p", repo)
+        assert not (repo / "claude_desktop_config.json").exists()
+        assert clients_mod._claude_desktop_config_path().exists()
+
+    def test_connect_preserves_other_servers(self, fake_home, repo):
+        cfg = clients_mod._claude_desktop_config_path()
+        cfg.parent.mkdir(parents=True)
+        cfg.write_text(json.dumps({"mcpServers": {"other": {"command": "x"}}}))
+        clients_mod.ClaudeDesktopClient().connect("http://x/mcp", "tok", "p", repo)
+        servers = json.loads(cfg.read_text())["mcpServers"]
+        assert "other" in servers and "wevex" in servers
+
+    def test_connect_refuses_to_clobber_corrupt_file(self, fake_home, repo):
+        cfg = clients_mod._claude_desktop_config_path()
+        cfg.parent.mkdir(parents=True)
+        cfg.write_text("{ not valid json ")
+        with pytest.raises(RuntimeError, match="not valid JSON"):
+            clients_mod.ClaudeDesktopClient().connect("http://x/mcp", "tok", "p", repo)
+        assert cfg.read_text() == "{ not valid json "
+
+    def test_disconnect_removes_wevex_only(self, fake_home, repo):
+        cfg = clients_mod._claude_desktop_config_path()
+        cfg.parent.mkdir(parents=True)
+        cfg.write_text(json.dumps({
+            "mcpServers": {"wevex": {"command": "npx"}, "other": {"command": "x"}}
+        }))
+        modified = clients_mod.ClaudeDesktopClient().disconnect(recorded_paths=[str(cfg)])
+        servers = json.loads(cfg.read_text())["mcpServers"]
+        assert "wevex" not in servers and "other" in servers
+        assert str(cfg) in modified
+
+    def test_detect_via_config_dir(self, fake_home):
+        clients_mod._claude_desktop_config_path().parent.mkdir(parents=True)
+        detected, _ = clients_mod.ClaudeDesktopClient().detect()
+        assert detected is True
+
+
+# ---------------------------------------------------------------------------
 # config_scope classification + select_sync_targets (the `wevex up`
 # auto-connect / per-project logic)
 # ---------------------------------------------------------------------------
@@ -1085,8 +1152,9 @@ class TestConfigScope:
             assert clients_mod.get_client(cid).config_scope == "project", cid
 
     def test_machine_wide_clients_are_global_scoped(self):
-        for cid in ["claude_code", "gemini_cli", "cline", "goose",
-                    "continue", "hermes", "opencode", "antigravity", "gptme"]:
+        for cid in ["claude_code", "claude_desktop", "gemini_cli", "cline",
+                    "goose", "continue", "hermes", "opencode", "antigravity",
+                    "gptme"]:
             assert clients_mod.get_client(cid).config_scope == "global", cid
 
 
