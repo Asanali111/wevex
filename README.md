@@ -18,6 +18,7 @@ One local daemon. Every coding client connects via MCP (or AGENTS.md for non-MCP
 
 ```
   Claude Code  Cursor  Windsurf  Kiro  Codex  Hermes  Goose  Crush  gptme
+  Cline  Roo Code  JetBrains Junie  Amazon Q  Warp  Zed
        │           │        │      │      │       │       │      │      │
        └──────────── MCP Streamable HTTP (127.0.0.1:8765/mcp) ─────────┘
   Continue.dev  Antigravity  VS Code / Copilot  opencode  (+ more via wevex connect)
@@ -67,24 +68,37 @@ After `wevex up`, every detected client automatically has shared context for the
 
 ### Supported clients
 
-`wevex connect` auto-detects and wires up any of these:
+`wevex up` auto-connects every client it detects on first run (no separate
+`wevex connect` step). `Scope` says where the config lives: **global** clients
+connect once per machine; **project** clients write into the repo, so they're
+(re)wired every time you run `wevex up` in a project.
 
-| Client | MCP config written | Notes |
-|--------|--------------------|-------|
-| Claude Code | `claude mcp add wevex` | Via CLI; bearer token in header |
-| Cursor | `.cursor/mcp.json` | |
-| Windsurf | `.windsurf/mcp.json` | Uses `serverUrl` key |
-| Kiro | `.kiro/settings/mcp.json` | AWS spec-first IDE (GA May 2026) |
-| VS Code / Copilot | `.vscode/mcp.json` | One entry covers both |
-| Codex CLI | `.codex/config.toml` | TOML `[[mcpServers]]` block |
-| Antigravity | `~/.gemini/antigravity/mcp_config.json` | Google's Gemini CLI replacement |
-| Hermes | `~/.hermes/config.yaml` + `~/.hermes/.env` | Nous Research; token in env var |
-| Goose | `~/.config/goose/config.yaml` | Block; `streamable_http` transport |
-| Crush | `.crush.json` | Charm; explicit `"type": "http"` |
-| gptme | `~/.config/gptme/config.toml` | TOML `[[mcp.servers]]` block |
-| Continue.dev | `~/.continue/mcpServers/wevex.yaml` | Dedicated block file |
-| opencode | `~/.config/opencode/config.json` | |
-| Gemini CLI | `~/.gemini/settings.json` | Sunset June 18 2026; use Antigravity |
+> **Security:** project-scoped configs embed the bearer token, so `wevex up`
+> adds them to `.git/info/exclude` automatically — they can't be accidentally
+> committed. `AGENTS.md` / `CLAUDE.md` carry no secret and stay committable.
+
+| Client | MCP config written | Scope | Notes |
+|--------|--------------------|-------|-------|
+| Claude Code | `claude mcp add wevex` | global | Via CLI; bearer token in header |
+| Cursor | `.cursor/mcp.json` | project | |
+| Windsurf | `.windsurf/mcp.json` | project | Uses `serverUrl` key |
+| Kiro | `.kiro/settings/mcp.json` | project | AWS spec-first IDE (GA May 2026) |
+| VS Code / Copilot | `.vscode/mcp.json` | project | One entry covers both |
+| Codex CLI | `.codex/config.toml` | project | TOML `[[mcpServers]]` block |
+| Cline | `…/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json` | global | VS Code extension; single global settings file |
+| Roo Code | `.roo/mcp.json` | project | Requires `type: "streamable-http"` |
+| JetBrains Junie | `.junie/mcp/mcp.json` | project | AI agent for IntelliJ/PyCharm/… |
+| Amazon Q | `.amazonq/mcp.json` | project | `type: "http"`; remote auth may need OAuth |
+| Warp | `.warp/.mcp.json` | project | Requires in-app approval to activate |
+| Zed | `.zed/settings.json` | project | `context_servers` via `npx mcp-remote` bridge (needs Node) |
+| Antigravity | `~/.gemini/antigravity/mcp_config.json` | global | Google's Gemini CLI replacement |
+| Hermes | `~/.hermes/config.yaml` + `~/.hermes/.env` | global | Nous Research; token in env var |
+| Goose | `~/.config/goose/config.yaml` | global | Block; `streamable_http` transport |
+| Crush | `.crush.json` | project | Charm; explicit `"type": "http"` |
+| gptme | `~/.config/gptme/config.toml` | global | TOML `[[mcp.servers]]` block |
+| Continue.dev | `~/.continue/mcpServers/wevex.yaml` | global | Dedicated block file |
+| opencode | `~/.config/opencode/config.json` | global | |
+| Gemini CLI | `~/.gemini/settings.json` | global | Sunset June 18 2026; use Antigravity |
 
 **Pi.dev**: no native MCP support (deliberate design choice). A community adapter exists at [pi-mcp-adapter](https://github.com/nicobailon/pi-mcp-adapter) but is unmaintained. Wevex does not auto-detect Pi.
 
@@ -116,7 +130,7 @@ again on first login in that case.
 | 2. Daemon | Install + start a background service (auto-relocates the venv to `~/.wevex/venv` if needed for macOS TCC) |
 | 3. Scope | Auto-detect from git remote (`git@github.com:user/repo.git` → `project:repo`) or cwd name |
 | 4. Hooks | Drop `.claude/settings.json` + `.cursor/rules/wevex.mdc` + `.wevex/scope` so every LLM auto-recalls and auto-remembers |
-| 5. Sync | Write MCP configs for every detected client (Claude Code, Cursor, Windsurf, Kiro, Codex, Hermes, Goose, Crush, gptme, Continue.dev, Antigravity, VS Code / Copilot, opencode) + AGENTS.md + CLAUDE.md |
+| 5. Connect | Auto-connect every detected client on first run (Claude Code, Cursor, Windsurf, Kiro, Codex, Cline, Roo Code, JetBrains Junie, Amazon Q, Warp, Zed, Hermes, Goose, Crush, gptme, Continue.dev, Antigravity, VS Code / Copilot, opencode, Gemini CLI) + AGENTS.md + CLAUDE.md. Project-scoped configs are added to `.git/info/exclude` so the embedded token never gets committed |
 | 6. Ingest | Index the codebase for semantic search — incremental, free re-runs |
 | 7. Watcher | Spawn a session-scoped subprocess that re-ingests changed files within ~2 seconds. Survives terminal close; dies on logout (re-spawned by next `wevex up`) |
 
