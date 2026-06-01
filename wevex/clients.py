@@ -89,6 +89,32 @@ def _write_json(path: Path, data: dict) -> None:
         f.write("\n")
 
 
+def _read_json_or_raise(path: Path, label: str) -> dict:
+    """Like ``_read_json`` but RAISES on a present-but-unparseable file instead
+    of silently returning ``{}``.
+
+    ``_read_json`` swallows ``JSONDecodeError`` and returns ``{}``; a caller
+    that then writes would *overwrite* the user's existing config. That is
+    catastrophic for shared/global files we don't own outright — Cline's
+    ``cline_mcp_settings.json`` (which holds every project's MCP servers; cf.
+    cline/cline#9663 where an installer deleted it) and Zed's ``settings.json``
+    (JSONC — comments make strict parsing fail on a perfectly valid file).
+    For those, refusing to write is the safe failure."""
+    if not path.exists():
+        return {}
+    text = path.read_text(encoding="utf-8")
+    if not text.strip():
+        return {}
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as e:
+        raise RuntimeError(
+            f"{label} config at {path} is not valid JSON ({e}); refusing to "
+            f"overwrite it. Fix or remove the file, then reconnect."
+        ) from e
+    return data if isinstance(data, dict) else {}
+
+
 def _delete_if_empty_or_orphan(path: Path, key_chain: list[str]) -> bool:
     """If a JSON file's mcpServers (or other root) is empty after removing wevex,
     leave the file but with empty containers — never delete user files."""
@@ -145,6 +171,14 @@ class BaseClient:
     id: str = ""
     display_name: str = ""
     description: str = ""
+    # Where this client's MCP config lives:
+    #   "project" — written into the repo (.cursor/mcp.json, .zed/settings.json,
+    #               …). Must be re-materialised in every project. Cheap write.
+    #   "global"  — written once per machine (~/.gemini/…, `claude mcp add`,
+    #               Cline's globalStorage, …). Re-running connect re-shells the
+    #               same global config, so `wevex up` only syncs these when
+    #               newly enrolled (preserves the iter-28 warm-path optimisation).
+    config_scope: str = "project"
 
     # Subclasses override
     def detect(self) -> tuple[bool, str]:
@@ -176,6 +210,7 @@ class ClaudeCodeClient(BaseClient):
     id = "claude_code"
     display_name = "Claude Code"
     description = "Anthropic's official CLI"
+    config_scope = "global"  # `claude mcp add` registers machine-wide
 
     def detect(self) -> tuple[bool, str]:
         return _detect_any(
@@ -326,6 +361,7 @@ class GeminiCLIClient(BaseClient):
     id = "gemini_cli"
     display_name = "Gemini CLI"
     description = "Google's command-line Gemini agent"
+    config_scope = "global"  # ~/.gemini/settings.json
 
     def detect(self) -> tuple[bool, str]:
         # Do not match Antigravity's nested ~/.gemini/antigravity dir alone.
@@ -369,6 +405,7 @@ class AntigravityClient(BaseClient):
     id = "antigravity"
     display_name = "Antigravity"
     description = "Google's Antigravity (Electron-based agent IDE)"
+    config_scope = "global"  # ~/.gemini/antigravity/mcp_config.json
 
     def detect(self) -> tuple[bool, str]:
         # Only the per-user config dir is a reliable signal — having
@@ -434,6 +471,7 @@ class OpenCodeClient(BaseClient):
     id = "opencode"
     display_name = "opencode"
     description = "Open-source TUI for AI coding agents"
+    config_scope = "global"  # ~/.config/opencode/config.json
 
     def detect(self) -> tuple[bool, str]:
         return _detect_any(
@@ -669,6 +707,7 @@ class GooseClient(BaseClient):
     id = "goose"
     display_name = "Goose"
     description = "Block's open-source local-first AI agent"
+    config_scope = "global"  # ~/.config/goose/config.yaml
 
     def detect(self) -> tuple[bool, str]:
         return _detect_any(
@@ -791,6 +830,7 @@ class GptmeClient(BaseClient):
     id = "gptme"
     display_name = "gptme"
     description = "Autonomous terminal agent"
+    config_scope = "global"  # ~/.config/gptme/config.toml
 
     def detect(self) -> tuple[bool, str]:
         return _detect_any(
@@ -884,6 +924,7 @@ class HermesClient(BaseClient):
     id = "hermes"
     display_name = "Hermes"
     description = "Nous Research's autonomous AI agent"
+    config_scope = "global"  # ~/.hermes/config.yaml
 
     def detect(self) -> tuple[bool, str]:
         return _detect_any(
@@ -1037,6 +1078,7 @@ class ContinueClient(BaseClient):
     id = "continue"
     display_name = "Continue.dev"
     description = "Open-source AI code assistant for VS Code / JetBrains"
+    config_scope = "global"  # ~/.continue/mcpServers/wevex.yaml
 
     # Continue.dev picks up standalone block files from ~/.continue/mcpServers/.
     # Documented at docs.continue.dev/customize/deep-dives/mcp (Quick Start).
@@ -1109,6 +1151,291 @@ class ContinueClient(BaseClient):
 
 
 # ---------------------------------------------------------------------------
+# Cline (VS Code extension — global MCP settings)
+# ---------------------------------------------------------------------------
+
+def _vscode_user_dir() -> Path:
+    """VS Code's per-user config dir, where extensions keep ``globalStorage``.
+
+    macOS:   ~/Library/Application Support/Code/User
+    Linux:   ~/.config/Code/User
+    Windows: %APPDATA%/Code/User
+    """
+    if _is_macos():
+        return Path.home() / "Library" / "Application Support" / "Code" / "User"
+    win = _appdata_dir("Code")
+    if win is not None:
+        return win / "User"
+    return Path.home() / ".config" / "Code" / "User"
+
+
+def _cline_settings_path() -> Path:
+    """Cline keeps its MCP servers in one global settings file under the VS Code
+    extension's ``globalStorage`` (extension id ``saoudrizwan.claude-dev``).
+    Cline is global-only — it has no per-project ``mcp.json`` like Cursor."""
+    return (
+        _vscode_user_dir()
+        / "globalStorage"
+        / "saoudrizwan.claude-dev"
+        / "settings"
+        / "cline_mcp_settings.json"
+    )
+
+
+class ClineClient(BaseClient):
+    id = "cline"
+    display_name = "Cline"
+    description = "Autonomous coding agent (VS Code extension)"
+    config_scope = "global"  # global cline_mcp_settings.json (not per-repo)
+
+    def detect(self) -> tuple[bool, str]:
+        # globalStorage dir only exists once the extension has run at least once.
+        gs = _vscode_user_dir() / "globalStorage" / "saoudrizwan.claude-dev"
+        return _detect_path(gs, _cline_settings_path())
+
+    def connect(self, mcp_url, bearer_token, scope_handle, repo) -> list[str]:
+        # Global file shared across every project's Cline MCP servers — must not
+        # be clobbered. _read_json_or_raise refuses to overwrite a corrupt file
+        # rather than silently resetting it to {} (cf. cline/cline#9663).
+        path = _cline_settings_path()
+        data = _read_json_or_raise(path, "Cline")
+        servers = data.setdefault("mcpServers", {})
+        # Cline infers transport from the presence of "url" — no "type" needed.
+        # disabled/autoApprove are Cline-native keys; include them so the entry
+        # round-trips cleanly through Cline's own UI.
+        servers["wevex"] = {
+            "url": mcp_url,
+            "headers": {"Authorization": f"Bearer {bearer_token}"},
+            "disabled": False,
+            "autoApprove": [],
+        }
+        _write_json(path, data)
+        return [str(path)]
+
+    def disconnect(self, recorded_paths=None) -> list[str]:
+        return _remove_wevex_from_json(
+            recorded_paths or [],
+            ["mcpServers"],
+            default_paths=[_cline_settings_path()],
+        )
+
+
+# ---------------------------------------------------------------------------
+# Roo Code (VS Code extension — project-level .roo/mcp.json)
+# ---------------------------------------------------------------------------
+
+class RooCodeClient(BaseClient):
+    id = "roo_code"
+    display_name = "Roo Code"
+    description = "Autonomous coding agent (VS Code extension, Cline fork)"
+
+    def detect(self) -> tuple[bool, str]:
+        gs = _vscode_user_dir() / "globalStorage" / "rooveterinaryinc.roo-cline"
+        return _detect_path(gs, Path.home() / ".roo")
+
+    def connect(self, mcp_url, bearer_token, scope_handle, repo) -> list[str]:
+        path = repo / ".roo" / "mcp.json"
+        data = _read_json(path)
+        data.setdefault("mcpServers", {})
+        # Roo REQUIRES an explicit "type" — unlike Cline/Kiro it does NOT infer
+        # transport from the url key (docs.roocode.com/features/mcp/server-transports).
+        data["mcpServers"]["wevex"] = {
+            "type": "streamable-http",
+            "url": mcp_url,
+            "headers": {"Authorization": f"Bearer {bearer_token}"},
+        }
+        _write_json(path, data)
+        return [str(path)]
+
+    def disconnect(self, recorded_paths=None) -> list[str]:
+        return _remove_wevex_from_json(
+            recorded_paths or [],
+            ["mcpServers"],
+            default_paths=[Path.cwd() / ".roo" / "mcp.json"],
+        )
+
+
+# ---------------------------------------------------------------------------
+# JetBrains Junie (AI agent for IntelliJ / PyCharm / GoLand / …)
+# ---------------------------------------------------------------------------
+
+class JunieClient(BaseClient):
+    id = "junie"
+    display_name = "JetBrains Junie"
+    description = "JetBrains' AI agent (IntelliJ, PyCharm, GoLand, …)"
+
+    def detect(self) -> tuple[bool, str]:
+        candidates = [Path.home() / ".junie"]
+        if _is_macos():
+            candidates.append(
+                Path.home() / "Library" / "Application Support" / "JetBrains"
+            )
+        else:
+            candidates.append(Path.home() / ".config" / "JetBrains")
+        return _detect_path(*candidates)
+
+    def connect(self, mcp_url, bearer_token, scope_handle, repo) -> list[str]:
+        # Junie reads .junie/mcp/mcp.json at project scope (and the same file
+        # under ~/.junie at user scope). Project scope keeps the wiring with
+        # the repo and shares Junie's JSON format with the JetBrains IDE plugin.
+        path = repo / ".junie" / "mcp" / "mcp.json"
+        data = _read_json(path)
+        data.setdefault("mcpServers", {})
+        # Junie infers transport from "url" vs "command" — no explicit type.
+        data["mcpServers"]["wevex"] = {
+            "url": mcp_url,
+            "headers": {"Authorization": f"Bearer {bearer_token}"},
+        }
+        _write_json(path, data)
+        return [str(path)]
+
+    def disconnect(self, recorded_paths=None) -> list[str]:
+        return _remove_wevex_from_json(
+            recorded_paths or [],
+            ["mcpServers"],
+            default_paths=[Path.cwd() / ".junie" / "mcp" / "mcp.json"],
+        )
+
+
+# ---------------------------------------------------------------------------
+# Amazon Q Developer CLI
+# ---------------------------------------------------------------------------
+
+class AmazonQClient(BaseClient):
+    id = "amazon_q"
+    display_name = "Amazon Q Developer"
+    description = "AWS's AI coding assistant (q CLI)"
+
+    def detect(self) -> tuple[bool, str]:
+        return _detect_any(
+            _detect_binary("q", "qchat"),
+            _detect_path(Path.home() / ".aws" / "amazonq"),
+        )
+
+    def connect(self, mcp_url, bearer_token, scope_handle, repo) -> list[str]:
+        # Workspace config: cwd/.amazonq/mcp.json (the legacy mcp.json format
+        # the q CLI still reads). Remote servers use type:"http" + url, per
+        # command-line-mcp-config-CLI. Amazon Q's docs lead with OAuth for
+        # remote auth; the bearer "headers" entry is best-effort and noted to
+        # the user in the connect summary.
+        path = repo / ".amazonq" / "mcp.json"
+        data = _read_json(path)
+        data.setdefault("mcpServers", {})
+        data["mcpServers"]["wevex"] = {
+            "type": "http",
+            "url": mcp_url,
+            "headers": {"Authorization": f"Bearer {bearer_token}"},
+        }
+        _write_json(path, data)
+        return [str(path)]
+
+    def disconnect(self, recorded_paths=None) -> list[str]:
+        return _remove_wevex_from_json(
+            recorded_paths or [],
+            ["mcpServers"],
+            default_paths=[Path.cwd() / ".amazonq" / "mcp.json"],
+        )
+
+
+# ---------------------------------------------------------------------------
+# Warp (agentic terminal / dev environment)
+# ---------------------------------------------------------------------------
+
+class WarpClient(BaseClient):
+    id = "warp"
+    display_name = "Warp"
+    description = "Agentic terminal / dev environment"
+
+    def detect(self) -> tuple[bool, str]:
+        candidates = [Path.home() / ".warp"]
+        if _is_macos():
+            candidates.append(Path("/Applications/Warp.app"))
+        return _detect_any(
+            _detect_binary("warp"),
+            _detect_path(*candidates),
+        )
+
+    def connect(self, mcp_url, bearer_token, scope_handle, repo) -> list[str]:
+        # Warp reads .warp/.mcp.json (project) and ~/.warp/.mcp.json (global).
+        # Same {"mcpServers": {...}} shape with url + headers. NOTE: Warp
+        # requires the user to APPROVE config edits in-app before the server
+        # activates — writing the file is necessary but not sufficient.
+        path = repo / ".warp" / ".mcp.json"
+        data = _read_json(path)
+        data.setdefault("mcpServers", {})
+        data["mcpServers"]["wevex"] = {
+            "url": mcp_url,
+            "headers": {"Authorization": f"Bearer {bearer_token}"},
+        }
+        _write_json(path, data)
+        return [str(path)]
+
+    def disconnect(self, recorded_paths=None) -> list[str]:
+        return _remove_wevex_from_json(
+            recorded_paths or [],
+            ["mcpServers"],
+            default_paths=[Path.cwd() / ".warp" / ".mcp.json"],
+        )
+
+
+# ---------------------------------------------------------------------------
+# Zed (native editor — stdio MCP via the mcp-remote bridge)
+# ---------------------------------------------------------------------------
+
+class ZedClient(BaseClient):
+    id = "zed"
+    display_name = "Zed"
+    description = "High-performance native code editor"
+
+    def detect(self) -> tuple[bool, str]:
+        candidates = [Path.home() / ".config" / "zed"]
+        if _is_macos():
+            candidates.append(Path("/Applications/Zed.app"))
+        return _detect_any(
+            _detect_binary("zed"),
+            _detect_path(*candidates),
+        )
+
+    def connect(self, mcp_url, bearer_token, scope_handle, repo) -> list[str]:
+        # Zed keys MCP servers under "context_servers". Its native streamable-
+        # HTTP support is still evolving, so we use the documented-stable
+        # bridge: `npx mcp-remote` proxies our HTTP daemon into the stdio
+        # frames Zed speaks. Requires Node/npx on PATH (noted to the user).
+        #
+        # settings.json is JSONC (comments allowed): _read_json would return {}
+        # on a comment-bearing file and the write would CLOBBER the user's
+        # editor settings. _read_json_or_raise refuses instead. We target the
+        # project file (usually absent) to minimise that surface.
+        path = repo / ".zed" / "settings.json"
+        data = _read_json_or_raise(path, "Zed")
+        servers = data.setdefault("context_servers", {})
+        servers["wevex"] = {
+            "source": "custom",
+            "command": "npx",
+            "args": [
+                "-y",
+                "mcp-remote",
+                mcp_url,
+                "--header",
+                f"Authorization:Bearer {bearer_token}",
+            ],
+            "env": {},
+        }
+        _write_json(path, data)
+        return [str(path)]
+
+    def disconnect(self, recorded_paths=None) -> list[str]:
+        # _remove_wevex_from_json reads via _read_json (silent {} on JSONC) and
+        # only writes when "wevex" is actually found, so a comment-bearing
+        # settings.json is left untouched rather than clobbered.
+        return _remove_wevex_from_json(
+            recorded_paths or [],
+            ["context_servers"],
+            default_paths=[Path.cwd() / ".zed" / "settings.json"],
+        )
+
+
+# ---------------------------------------------------------------------------
 # Registry
 # ---------------------------------------------------------------------------
 
@@ -1127,6 +1454,12 @@ ALL_CLIENTS: list[BaseClient] = [
     CrushClient(),
     KiroClient(),
     ContinueClient(),
+    ClineClient(),
+    RooCodeClient(),
+    JunieClient(),
+    AmazonQClient(),
+    WarpClient(),
+    ZedClient(),
 ]
 
 
@@ -1135,6 +1468,38 @@ def get_client(client_id: str) -> Optional[BaseClient]:
         if c.id == client_id:
             return c
     return None
+
+
+def select_sync_targets(already: set[str], detected: set[str]) -> list[str]:
+    """Decide which clients ``wevex up`` should (re-)materialise this run.
+
+    This is the heart of the "install + one command connects everything"
+    behaviour. It is pure (no I/O) so the warm-path / new-project logic is
+    unit-testable without spinning up a daemon.
+
+    Enrollment
+        - First run ever (``already`` empty): enroll EVERY detected client.
+        - Thereafter: only the already-enrolled set — so a deliberate
+          ``wevex connect <c> --remove`` sticks across ``up`` runs, and a
+          newly-installed tool is picked up via an explicit ``wevex connect``.
+
+    Cost split (preserves the iter-28 warm-path optimisation)
+        - ``config_scope == "project"`` clients write into the repo and MUST
+          be re-materialised every run (this is what makes the *second*
+          project's ``wevex up`` actually wire up its IDE configs).
+        - ``config_scope == "global"`` clients are machine-wide; re-running
+          their connect re-shells a subprocess (e.g. ``claude mcp add``) for
+          no gain, so they are synced only when *newly* enrolled.
+    """
+    enrolled = set(detected) if not already else set(already)
+    targets: list[str] = []
+    for cid in sorted(enrolled):
+        c = get_client(cid)
+        if c is None:
+            continue
+        if c.config_scope == "project" or cid not in already:
+            targets.append(cid)
+    return targets
 
 
 def all_ids() -> list[str]:

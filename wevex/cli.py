@@ -200,7 +200,8 @@ def up(
          (launchd on macOS, systemd-user on Linux, nohup elsewhere)
       3. Auto-detect a scope from the git remote or directory name
       4. Install autonomous hooks (.claude/settings.json + .cursor/rules + .wevex/scope)
-      5. Sync MCP configs to all installed LLM clients
+      5. Auto-connect every detected LLM client (first run) and write this
+         project's MCP configs — no separate `wevex connect` step needed
       6. Ingest the codebase for RAG
     """
     from .agents_md import render_agents_md
@@ -391,24 +392,48 @@ def up(
                 for e in report.errors:
                     err_console.print(f"[red]✗[/red] {e}")
 
-        # ---- 6. sync MCP configs ----
-        # Iter 28: on the warm path (daemon already healthy at entry) the
-        # per-client MCP config fan-out is skipped — each client.connect()
-        # spawns a subprocess (e.g. `claude mcp add`) and the configs are
-        # idempotent and rarely changed. The daemon's `_agents_md_sync_loop`
-        # owns AGENTS.md regen so it still picks up new fragments within
-        # `agents_md_sync_interval` (60 s default). `wevex connect` is the
-        # explicit path when the user actually adds a new client.
-        if not no_sync and not was_already_healthy:
+        # ---- 6. connect MCP clients (always-run, per-project) ----
+        # Deliberately NOT gated on `was_already_healthy`. The daemon is one
+        # global process, so the *second* project's `wevex up` runs warm — but
+        # its per-project client configs (.cursor/mcp.json, .zed/settings.json,
+        # …) still have to be written for that repo. Ingest stays cold-only
+        # (the watcher subprocess owns it); connect can't.
+        #
+        # Enrollment policy:
+        #   - First run ever (registry empty): auto-enroll EVERY detected
+        #     client, so "install + one command" wires up everything on the
+        #     machine with no separate `wevex connect` step.
+        #   - Thereafter: materialise only the already-enrolled set. A
+        #     deliberate `wevex connect <c> --remove` therefore sticks across
+        #     `up` runs; a newly-installed tool is picked up with an explicit
+        #     `wevex connect`.
+        #
+        # Cost control (keeps the iter-28 warm-path win): project-scoped
+        # clients are cheap file writes and are re-materialised every run;
+        # global-scoped clients (Claude Code's `claude mcp add` subprocess,
+        # ~/.gemini, …) are only synced when *newly* enrolled — never
+        # re-shelled on a warm re-run of an already-connected project.
+        if not no_sync:
+            from . import clients as clients_mod
             from . import connections as conns
-            connected = conns.get_connected_ids()
-            if not connected:
+            already = set(conns.get_connected_ids())
+            detected = {d["id"] for d in clients_mod.detect_all() if d["detected"]}
+            targets = clients_mod.select_sync_targets(already, detected)
+            if not detected and not already:
                 console.print(
-                    "[yellow]⚠[/yellow] No LLM clients connected yet. "
-                    "Run [bold]wevex connect[/bold] to pick which tools should "
-                    "share context, then re-run [bold]wevex up[/bold]."
+                    "[yellow]⚠[/yellow] No supported LLM clients detected on "
+                    "this machine. Install one (Claude Code, Cursor, Zed, …) "
+                    "then re-run [bold]wevex up[/bold]."
                 )
             else:
+                # NOTE: `else`, not `elif targets:`. We must reach sync_all even
+                # when `targets` is empty — e.g. a Claude-Code-only user opening
+                # their 2nd project, where the only enrolled client is global +
+                # already connected. sync_all still writes the universal
+                # AGENTS.md + CLAUDE.md shim for THIS project, so every enrolled
+                # project gets context regardless of client mix. (An earlier
+                # `elif targets:` silently skipped project context for all-global
+                # setups — caught in review.)
                 agents_md_content = render_agents_md(
                     scope_handle, storage,
                     daemon_url=cfg.base_url,
@@ -421,17 +446,24 @@ def up(
                     scope_handle=scope_handle,
                     repo_path=repo_path,
                     agents_md_content=agents_md_content,
-                    client_ids=connected,
+                    client_ids=targets,
                 )
-                written_count = len(sync_result.written)
-                skipped_count = len(sync_result.skipped)
-                console.print(
-                    f"[green]✓[/green] Synced [bold]{written_count}[/bold] LLM client config(s)"
-                    + (f" ({skipped_count} skipped)" if skipped_count else "")
-                )
-                if sync_result.errors:
-                    for e in sync_result.errors:
-                        err_console.print(f"[red]✗[/red] {e}")
+                newly = sorted(set(targets) - already)
+                if newly:
+                    names = ", ".join(
+                        clients_mod.get_client(c).display_name for c in newly
+                    )
+                    console.print(
+                        f"[green]✓[/green] Connected [bold]{names}[/bold]; "
+                        f"wrote project context (AGENTS.md)"
+                    )
+                else:
+                    console.print(
+                        "[green]✓[/green] Refreshed project context "
+                        "(AGENTS.md) for this project"
+                    )
+                for e in sync_result.errors:
+                    err_console.print(f"[red]✗[/red] {e}")
 
         # ---- 6.5. Safety guards (_refuse_root + .git check) ran earlier,
         # before daemon start. See section 2.5 above (moved in iter 27 so

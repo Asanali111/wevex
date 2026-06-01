@@ -57,7 +57,7 @@ class TestDetectAll:
         # a developer machine that happens to have those apps installed — the
         # fake_home fixture cannot intercept non-home absolute paths. Skip those
         # entries so the test remains meaningful on real developer machines.
-        ABSOLUTE_PATH_CLIENTS = {"windsurf", "cursor", "vscode"}
+        ABSOLUTE_PATH_CLIENTS = {"windsurf", "cursor", "vscode", "zed", "warp"}
         out = clients_mod.detect_all()
         for entry in out:
             if entry["id"] in ABSOLUTE_PATH_CLIENTS:
@@ -752,3 +752,396 @@ class TestGptmeClient:
         client = clients_mod.GptmeClient()
         detected, _ = client.detect()
         assert detected is False
+
+
+# ---------------------------------------------------------------------------
+# Cline (global VS Code globalStorage settings)
+# ---------------------------------------------------------------------------
+
+class TestClineClient:
+    def test_connect_writes_global_settings(self, fake_home, repo):
+        client = clients_mod.ClineClient()
+        paths = client.connect("http://x/mcp", "tok", "project:p", repo)
+        # Compute the expected path through the SAME helper the client uses so
+        # the assertion holds on every platform (macOS Library/... vs Linux
+        # .config/...), not just the host the test happens to run on.
+        cfg = clients_mod._cline_settings_path()
+        assert cfg.exists()
+        assert str(cfg) in paths
+        entry = json.loads(cfg.read_text())["mcpServers"]["wevex"]
+        assert entry["url"] == "http://x/mcp"
+        assert entry["headers"]["Authorization"] == "Bearer tok"
+        # Cline infers transport from "url" — must NOT write a "type" field.
+        assert "type" not in entry
+
+    def test_connect_is_global_not_repo_relative(self, fake_home, repo):
+        """Cline has no per-project mcp.json — connect must land in the global
+        settings file, never under the repo."""
+        clients_mod.ClineClient().connect("http://x/mcp", "tok", "p", repo)
+        assert not (repo / ".cline").exists()
+        assert clients_mod._cline_settings_path().exists()
+
+    def test_connect_preserves_other_servers(self, fake_home, repo):
+        cfg = clients_mod._cline_settings_path()
+        cfg.parent.mkdir(parents=True)
+        cfg.write_text(json.dumps({"mcpServers": {"other": {"url": "http://other"}}}))
+        clients_mod.ClineClient().connect("http://x/mcp", "tok", "p", repo)
+        servers = json.loads(cfg.read_text())["mcpServers"]
+        assert "other" in servers and "wevex" in servers
+
+    def test_connect_refuses_to_clobber_corrupt_file(self, fake_home, repo):
+        """A corrupt settings file holds every project's MCP servers — refuse
+        to overwrite it rather than silently resetting to {} (cline#9663)."""
+        cfg = clients_mod._cline_settings_path()
+        cfg.parent.mkdir(parents=True)
+        cfg.write_text("{ this is not valid json ")
+        with pytest.raises(RuntimeError, match="not valid JSON"):
+            clients_mod.ClineClient().connect("http://x/mcp", "tok", "p", repo)
+        # File left exactly as we found it.
+        assert cfg.read_text() == "{ this is not valid json "
+
+    def test_disconnect_removes_wevex_only(self, fake_home, repo):
+        cfg = clients_mod._cline_settings_path()
+        cfg.parent.mkdir(parents=True)
+        cfg.write_text(json.dumps({
+            "mcpServers": {
+                "wevex": {"url": "http://x/mcp"},
+                "other": {"url": "http://other"},
+            }
+        }))
+        modified = clients_mod.ClineClient().disconnect(recorded_paths=[str(cfg)])
+        servers = json.loads(cfg.read_text())["mcpServers"]
+        assert "wevex" not in servers and "other" in servers
+        assert str(cfg) in modified
+
+    def test_detect_via_globalstorage_dir(self, fake_home):
+        gs = (
+            clients_mod._vscode_user_dir()
+            / "globalStorage" / "saoudrizwan.claude-dev"
+        )
+        gs.mkdir(parents=True)
+        detected, _ = clients_mod.ClineClient().detect()
+        assert detected is True
+
+    def test_clean_machine_not_detected(self, fake_home):
+        detected, _ = clients_mod.ClineClient().detect()
+        assert detected is False
+
+
+# ---------------------------------------------------------------------------
+# Roo Code (project .roo/mcp.json)
+# ---------------------------------------------------------------------------
+
+class TestRooCodeClient:
+    def test_connect_writes_mcp_json_with_type(self, fake_home, repo):
+        client = clients_mod.RooCodeClient()
+        paths = client.connect("http://x/mcp", "tok", "project:p", repo)
+        cfg = repo / ".roo" / "mcp.json"
+        assert cfg.exists() and str(cfg) in paths
+        entry = json.loads(cfg.read_text())["mcpServers"]["wevex"]
+        # Roo REQUIRES an explicit streamable-http type (does not infer from url).
+        assert entry["type"] == "streamable-http"
+        assert entry["url"] == "http://x/mcp"
+        assert entry["headers"]["Authorization"] == "Bearer tok"
+
+    def test_connect_preserves_other_servers(self, fake_home, repo):
+        cfg = repo / ".roo" / "mcp.json"
+        cfg.parent.mkdir(parents=True)
+        cfg.write_text(json.dumps({"mcpServers": {"other": {"url": "http://other"}}}))
+        clients_mod.RooCodeClient().connect("http://x/mcp", "tok", "p", repo)
+        servers = json.loads(cfg.read_text())["mcpServers"]
+        assert "other" in servers and "wevex" in servers
+
+    def test_disconnect_removes_wevex_only(self, fake_home, repo):
+        cfg = repo / ".roo" / "mcp.json"
+        cfg.parent.mkdir(parents=True)
+        cfg.write_text(json.dumps({
+            "mcpServers": {"wevex": {"url": "http://x"}, "other": {"url": "http://o"}}
+        }))
+        modified = clients_mod.RooCodeClient().disconnect(recorded_paths=[str(cfg)])
+        servers = json.loads(cfg.read_text())["mcpServers"]
+        assert "wevex" not in servers and "other" in servers
+        assert str(cfg) in modified
+
+    def test_detect_via_roo_home_dir(self, fake_home):
+        (fake_home / ".roo").mkdir()
+        detected, _ = clients_mod.RooCodeClient().detect()
+        assert detected is True
+
+    def test_clean_machine_not_detected(self, fake_home):
+        detected, _ = clients_mod.RooCodeClient().detect()
+        assert detected is False
+
+
+# ---------------------------------------------------------------------------
+# JetBrains Junie (project .junie/mcp/mcp.json)
+# ---------------------------------------------------------------------------
+
+class TestJunieClient:
+    def test_connect_writes_nested_mcp_json(self, fake_home, repo):
+        client = clients_mod.JunieClient()
+        paths = client.connect("http://x/mcp", "tok", "project:p", repo)
+        cfg = repo / ".junie" / "mcp" / "mcp.json"
+        assert cfg.exists() and str(cfg) in paths
+        entry = json.loads(cfg.read_text())["mcpServers"]["wevex"]
+        assert entry["url"] == "http://x/mcp"
+        assert entry["headers"]["Authorization"] == "Bearer tok"
+        assert "type" not in entry  # Junie infers from url
+
+    def test_connect_preserves_other_servers(self, fake_home, repo):
+        cfg = repo / ".junie" / "mcp" / "mcp.json"
+        cfg.parent.mkdir(parents=True)
+        cfg.write_text(json.dumps({"mcpServers": {"other": {"url": "http://other"}}}))
+        clients_mod.JunieClient().connect("http://x/mcp", "tok", "p", repo)
+        servers = json.loads(cfg.read_text())["mcpServers"]
+        assert "other" in servers and "wevex" in servers
+
+    def test_disconnect_removes_wevex_only(self, fake_home, repo):
+        cfg = repo / ".junie" / "mcp" / "mcp.json"
+        cfg.parent.mkdir(parents=True)
+        cfg.write_text(json.dumps({
+            "mcpServers": {"wevex": {"url": "http://x"}, "other": {"url": "http://o"}}
+        }))
+        modified = clients_mod.JunieClient().disconnect(recorded_paths=[str(cfg)])
+        servers = json.loads(cfg.read_text())["mcpServers"]
+        assert "wevex" not in servers and "other" in servers
+        assert str(cfg) in modified
+
+    def test_detect_via_junie_home_dir(self, fake_home):
+        (fake_home / ".junie").mkdir()
+        detected, _ = clients_mod.JunieClient().detect()
+        assert detected is True
+
+    def test_clean_machine_not_detected(self, fake_home):
+        detected, _ = clients_mod.JunieClient().detect()
+        assert detected is False
+
+
+# ---------------------------------------------------------------------------
+# Amazon Q Developer (project .amazonq/mcp.json)
+# ---------------------------------------------------------------------------
+
+class TestAmazonQClient:
+    def test_connect_writes_http_type_and_url(self, fake_home, repo):
+        client = clients_mod.AmazonQClient()
+        paths = client.connect("http://x/mcp", "tok", "project:p", repo)
+        cfg = repo / ".amazonq" / "mcp.json"
+        assert cfg.exists() and str(cfg) in paths
+        entry = json.loads(cfg.read_text())["mcpServers"]["wevex"]
+        # Amazon Q's remote schema uses type:"http" + url.
+        assert entry["type"] == "http"
+        assert entry["url"] == "http://x/mcp"
+        assert entry["headers"]["Authorization"] == "Bearer tok"
+
+    def test_connect_preserves_other_servers(self, fake_home, repo):
+        cfg = repo / ".amazonq" / "mcp.json"
+        cfg.parent.mkdir(parents=True)
+        cfg.write_text(json.dumps({"mcpServers": {"other": {"command": "x"}}}))
+        clients_mod.AmazonQClient().connect("http://x/mcp", "tok", "p", repo)
+        servers = json.loads(cfg.read_text())["mcpServers"]
+        assert "other" in servers and "wevex" in servers
+
+    def test_disconnect_removes_wevex_only(self, fake_home, repo):
+        cfg = repo / ".amazonq" / "mcp.json"
+        cfg.parent.mkdir(parents=True)
+        cfg.write_text(json.dumps({
+            "mcpServers": {"wevex": {"url": "http://x"}, "other": {"command": "x"}}
+        }))
+        modified = clients_mod.AmazonQClient().disconnect(recorded_paths=[str(cfg)])
+        servers = json.loads(cfg.read_text())["mcpServers"]
+        assert "wevex" not in servers and "other" in servers
+        assert str(cfg) in modified
+
+    def test_detect_via_aws_amazonq_dir(self, fake_home):
+        (fake_home / ".aws" / "amazonq").mkdir(parents=True)
+        detected, _ = clients_mod.AmazonQClient().detect()
+        assert detected is True
+
+    def test_clean_machine_not_detected(self, fake_home):
+        detected, _ = clients_mod.AmazonQClient().detect()
+        assert detected is False
+
+
+# ---------------------------------------------------------------------------
+# Warp (project .warp/.mcp.json)
+# ---------------------------------------------------------------------------
+
+class TestWarpClient:
+    def test_connect_writes_mcp_json(self, fake_home, repo):
+        client = clients_mod.WarpClient()
+        paths = client.connect("http://x/mcp", "tok", "project:p", repo)
+        cfg = repo / ".warp" / ".mcp.json"
+        assert cfg.exists() and str(cfg) in paths
+        entry = json.loads(cfg.read_text())["mcpServers"]["wevex"]
+        assert entry["url"] == "http://x/mcp"
+        assert entry["headers"]["Authorization"] == "Bearer tok"
+
+    def test_connect_preserves_other_servers(self, fake_home, repo):
+        cfg = repo / ".warp" / ".mcp.json"
+        cfg.parent.mkdir(parents=True)
+        cfg.write_text(json.dumps({"mcpServers": {"other": {"url": "http://other"}}}))
+        clients_mod.WarpClient().connect("http://x/mcp", "tok", "p", repo)
+        servers = json.loads(cfg.read_text())["mcpServers"]
+        assert "other" in servers and "wevex" in servers
+
+    def test_disconnect_removes_wevex_only(self, fake_home, repo):
+        cfg = repo / ".warp" / ".mcp.json"
+        cfg.parent.mkdir(parents=True)
+        cfg.write_text(json.dumps({
+            "mcpServers": {"wevex": {"url": "http://x"}, "other": {"url": "http://o"}}
+        }))
+        modified = clients_mod.WarpClient().disconnect(recorded_paths=[str(cfg)])
+        servers = json.loads(cfg.read_text())["mcpServers"]
+        assert "wevex" not in servers and "other" in servers
+        assert str(cfg) in modified
+
+    def test_detect_via_warp_home_dir(self, fake_home):
+        (fake_home / ".warp").mkdir()
+        detected, _ = clients_mod.WarpClient().detect()
+        assert detected is True
+
+
+# ---------------------------------------------------------------------------
+# Zed (project .zed/settings.json via mcp-remote bridge)
+# ---------------------------------------------------------------------------
+
+class TestZedClient:
+    def test_connect_writes_context_server_bridge(self, fake_home, repo):
+        client = clients_mod.ZedClient()
+        paths = client.connect("http://x/mcp", "tok", "project:p", repo)
+        cfg = repo / ".zed" / "settings.json"
+        assert cfg.exists() and str(cfg) in paths
+        entry = json.loads(cfg.read_text())["context_servers"]["wevex"]
+        # Zed speaks stdio — connection is the npx mcp-remote bridge.
+        assert entry["command"] == "npx"
+        assert "mcp-remote" in entry["args"]
+        assert "http://x/mcp" in entry["args"]
+        # Bearer token passed via --header as a single arg (no shell splitting).
+        assert "Authorization:Bearer tok" in entry["args"]
+
+    def test_connect_preserves_other_context_servers(self, fake_home, repo):
+        cfg = repo / ".zed" / "settings.json"
+        cfg.parent.mkdir(parents=True)
+        cfg.write_text(json.dumps({"context_servers": {"other": {"command": "x"}}}))
+        clients_mod.ZedClient().connect("http://x/mcp", "tok", "p", repo)
+        servers = json.loads(cfg.read_text())["context_servers"]
+        assert "other" in servers and "wevex" in servers
+
+    def test_connect_refuses_to_clobber_jsonc(self, fake_home, repo):
+        """settings.json is JSONC — a comment-bearing (valid for Zed) file must
+        not be silently overwritten with strict JSON."""
+        cfg = repo / ".zed" / "settings.json"
+        cfg.parent.mkdir(parents=True)
+        original = '{\n  // user comment\n  "theme": "One Dark"\n}\n'
+        cfg.write_text(original)
+        with pytest.raises(RuntimeError, match="not valid JSON"):
+            clients_mod.ZedClient().connect("http://x/mcp", "tok", "p", repo)
+        assert cfg.read_text() == original
+
+    def test_disconnect_removes_wevex_only(self, fake_home, repo):
+        cfg = repo / ".zed" / "settings.json"
+        cfg.parent.mkdir(parents=True)
+        cfg.write_text(json.dumps({
+            "context_servers": {
+                "wevex": {"command": "npx"},
+                "other": {"command": "x"},
+            }
+        }))
+        modified = clients_mod.ZedClient().disconnect(recorded_paths=[str(cfg)])
+        servers = json.loads(cfg.read_text())["context_servers"]
+        assert "wevex" not in servers and "other" in servers
+        assert str(cfg) in modified
+
+    def test_disconnect_leaves_jsonc_untouched(self, fake_home, repo):
+        """disconnect must not clobber a comment-bearing settings.json either."""
+        cfg = repo / ".zed" / "settings.json"
+        cfg.parent.mkdir(parents=True)
+        original = '{\n  // keep me\n  "theme": "One Dark"\n}\n'
+        cfg.write_text(original)
+        modified = clients_mod.ZedClient().disconnect(recorded_paths=[str(cfg)])
+        assert modified == []
+        assert cfg.read_text() == original
+
+    def test_detect_via_zed_config_dir(self, fake_home):
+        (fake_home / ".config" / "zed").mkdir(parents=True)
+        detected, _ = clients_mod.ZedClient().detect()
+        assert detected is True
+
+
+# ---------------------------------------------------------------------------
+# config_scope classification + select_sync_targets (the `wevex up`
+# auto-connect / per-project logic)
+# ---------------------------------------------------------------------------
+
+class TestConfigScope:
+    def test_every_client_has_valid_scope(self):
+        for c in clients_mod.ALL_CLIENTS:
+            assert c.config_scope in {"project", "global"}, c.id
+
+    def test_repo_relative_clients_are_project_scoped(self):
+        # These write configs INTO the repo, so they must be per-project.
+        for cid in ["cursor", "vscode", "zed", "roo_code", "junie",
+                    "amazon_q", "warp", "kiro", "crush", "codex", "windsurf"]:
+            assert clients_mod.get_client(cid).config_scope == "project", cid
+
+    def test_machine_wide_clients_are_global_scoped(self):
+        for cid in ["claude_code", "gemini_cli", "cline", "goose",
+                    "continue", "hermes", "opencode", "antigravity", "gptme"]:
+            assert clients_mod.get_client(cid).config_scope == "global", cid
+
+
+class TestSelectSyncTargets:
+    def test_first_run_enrolls_everything_detected(self):
+        """Empty registry → connect every detected client (the install + one
+        command experience)."""
+        detected = {"cursor", "claude_code", "zed", "gemini_cli"}
+        targets = clients_mod.select_sync_targets(already=set(), detected=detected)
+        assert set(targets) == detected
+
+    def test_warm_rerun_skips_global_but_rewrites_project(self):
+        """Re-running `up` in the same project must NOT re-shell global clients
+        (claude mcp add), but MUST re-write the cheap project configs."""
+        connected = {"cursor", "claude_code", "zed", "gemini_cli"}
+        targets = clients_mod.select_sync_targets(already=connected, detected=connected)
+        # project-scoped re-materialised; global-scoped already done → skipped.
+        assert set(targets) == {"cursor", "zed"}
+        assert "claude_code" not in targets and "gemini_cli" not in targets
+
+    def test_new_project_while_warm_still_writes_project_configs(self):
+        """THE regression that matters: daemon already up + already-connected
+        clients from project A → project B's `up` still materialises its
+        per-project IDE configs. Without this the 2nd-project-onward flow
+        silently writes nothing."""
+        connected_from_project_a = {"cursor", "zed", "claude_code"}
+        # In project B the same clients are detected and already enrolled.
+        targets = clients_mod.select_sync_targets(
+            already=connected_from_project_a,
+            detected=connected_from_project_a,
+        )
+        assert "cursor" in targets and "zed" in targets
+
+    def test_deliberate_disconnect_sticks(self):
+        """A client the user removed must NOT be auto-re-added on the next
+        `up`, even though it's still installed/detected."""
+        # User connected everything, then `wevex connect cursor --remove`.
+        already = {"claude_code", "zed"}          # cursor intentionally gone
+        detected = {"cursor", "zed", "claude_code"}  # cursor still installed
+        targets = clients_mod.select_sync_targets(already=already, detected=detected)
+        assert "cursor" not in targets
+        # zed (project, still enrolled) is re-materialised; claude_code skipped.
+        assert targets == ["zed"]
+
+    def test_new_install_after_first_run_needs_explicit_connect(self):
+        """Once enrolled, a newly-installed tool is NOT auto-grabbed — the
+        enrolled set is authoritative after the first run."""
+        already = {"cursor"}
+        detected = {"cursor", "zed"}  # zed installed later
+        targets = clients_mod.select_sync_targets(already=already, detected=detected)
+        assert "zed" not in targets
+        assert targets == ["cursor"]
+
+    def test_unknown_ids_are_ignored(self):
+        targets = clients_mod.select_sync_targets(
+            already=set(), detected={"cursor", "not-a-real-client"}
+        )
+        assert targets == ["cursor"]
