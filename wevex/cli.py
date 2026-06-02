@@ -40,6 +40,52 @@ console = Console()
 err_console = Console(stderr=True)
 
 
+def _ensure_windows_path() -> None:
+    """Add the Python user Scripts dir to PATH if missing on Windows.
+
+    Fixes `wevex: command not found` after a plain `pip install wevex`.
+    pip --user installs to %APPDATA%\\Python\\PythonXYZ\\Scripts which Windows
+    does not add to PATH automatically.  Runs once per shell session (fast
+    no-op on subsequent calls and on non-Windows platforms).
+    """
+    if sys.platform != "win32":
+        return
+    import sysconfig
+    scripts = Path(sysconfig.get_path("scripts", "nt_user"))
+    if not scripts.exists():
+        return
+    scripts_str = str(scripts)
+    path_entries = os.environ.get("PATH", "").split(os.pathsep)
+    if any(e.rstrip("\\") == scripts_str.rstrip("\\") for e in path_entries):
+        return
+    # Not on PATH — fix for this process and permanently in the registry.
+    os.environ["PATH"] = scripts_str + os.pathsep + os.environ.get("PATH", "")
+    try:
+        import winreg
+        key = winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER, "Environment", 0, winreg.KEY_ALL_ACCESS
+        )
+        try:
+            current, _ = winreg.QueryValueEx(key, "PATH")
+        except FileNotFoundError:
+            current = ""
+        entries = [e for e in current.split(os.pathsep) if e]
+        if scripts_str not in entries:
+            winreg.SetValueEx(
+                key, "PATH", 0, winreg.REG_EXPAND_SZ,
+                os.pathsep.join(entries + [scripts_str])
+            )
+        winreg.CloseKey(key)
+        err_console.print(
+            f"[yellow]PATH updated:[/yellow] added {scripts_str} to your user PATH. "
+            "Open a new terminal so [bold]wevex[/bold] works from anywhere."
+        )
+    except Exception:
+        err_console.print(
+            f"[yellow]Tip:[/yellow] add this to your PATH so wevex works from any terminal:\n"
+            f"  [dim]{scripts_str}[/dim]"
+        )
+
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -149,6 +195,7 @@ def main(ctx: click.Context) -> None:
 
     Full docs: https://github.com/Asanali111/wevex
     """
+    _ensure_windows_path()
     if ctx.invoked_subcommand is None:
         click.echo(ctx.get_help())
 
@@ -708,6 +755,78 @@ def restart() -> None:
         sys.exit(1)
 
 
+def _windows_detached_upgrade(latest, console, err_console, ui) -> None:
+    """Run the pip upgrade on Windows without hitting the locked-exe error.
+
+    A running ``wevex.exe`` can't be deleted, so pip's "Uninstalling
+    wevex-X" step dies with WinError 32. Spawn a detached Python helper in a
+    new console that waits for this process to exit, retries
+    ``pip install --upgrade wevex`` until the exe unlocks, then restarts the
+    daemon. The foreground command returns immediately afterwards so the file
+    is freed.
+    """
+    import tempfile
+    import textwrap
+
+    helper_src = textwrap.dedent(
+        f"""
+        import subprocess, sys, time, os
+        py = {sys.executable!r}
+        print("Waiting for wevex to close, then upgrading...", flush=True)
+        ok = False
+        for _ in range(60):
+            r = subprocess.run([py, "-m", "pip", "install", "--upgrade", "wevex"])
+            if r.returncode == 0:
+                ok = True
+                break
+            time.sleep(1)
+        if ok:
+            print("\\nUpgrade complete. Restarting the wevex daemon...", flush=True)
+            subprocess.run([py, "-m", "wevex", "restart"])
+            print("\\nDone -- you can close this window.", flush=True)
+        else:
+            print("\\nUpgrade failed after several retries. Close any running "
+                  "wevex processes and run 'wevex update' again.", flush=True)
+        try:
+            os.remove(__file__)
+        except OSError:
+            pass
+        time.sleep(6)
+        sys.exit(0 if ok else 1)
+        """
+    ).strip()
+
+    fd, helper_path = tempfile.mkstemp(prefix="wevex_upgrade_", suffix=".py")
+    try:
+        os.write(fd, helper_src.encode("utf-8"))
+    finally:
+        os.close(fd)
+
+    CREATE_NEW_CONSOLE = 0x00000010
+    CREATE_NEW_PROCESS_GROUP = 0x00000200
+    try:
+        subprocess.Popen(
+            [sys.executable, helper_path],
+            creationflags=CREATE_NEW_CONSOLE | CREATE_NEW_PROCESS_GROUP,
+            close_fds=True,
+        )
+    except Exception as exc:  # pragma: no cover - defensive
+        err_console.print(f"  [red]✗[/red] Could not start the upgrade helper: {exc}")
+        sys.exit(1)
+
+    ui.blank()
+    ui.step(
+        f"Upgrading wevex → {latest} in a new window",
+        detail="this window must close so the running wevex.exe can be replaced",
+        state="ok",
+    )
+    console.print(
+        "  [dim]The daemon restarts automatically when the upgrade finishes "
+        "(a few seconds). Run [bold]wevex status[/bold] afterwards to confirm.[/dim]"
+    )
+    ui.blank()
+
+
 @main.command()
 @click.option("--check", "check_only", is_flag=True, default=False,
               help="Only check for an update; don't install anything.")
@@ -804,6 +923,16 @@ def update(check_only: bool) -> None:
     else:
         # Fallback: pip install --upgrade in the same Python that's running
         upgrade_cmd = [sys.executable, "-m", "pip", "install", "--upgrade", "wevex"]
+
+    # Windows can't replace a running executable: pip's `Uninstalling
+    # wevex-X` step fails with WinError 32 because *this* wevex.exe is the
+    # locked file. Hand the pip upgrade to a detached helper that waits for
+    # this process to exit, then upgrades and restarts the daemon. pipx / uv
+    # manage their own shims, so only the pip fallback needs this.
+    is_pip_fallback = not (is_pipx or is_uv_tool)
+    if sys.platform == "win32" and is_pip_fallback:
+        _windows_detached_upgrade(latest, console, err_console, ui)
+        return
 
     ui.blank()
     ui.step(f"Upgrading wevex → {latest}", detail=" ".join(upgrade_cmd), state="ok")
@@ -1059,7 +1188,7 @@ def _doctor_reindex_embeddings() -> None:
         ui.blank()
 
         rows = storage._conn.execute(
-            "SELECT id, content, embedding FROM fragments "
+            "SELECT id, content, content_embedding FROM fragments "
             "WHERE is_stale = 0 AND content IS NOT NULL AND content != ''",
         ).fetchall()
         total = len(rows)
@@ -1074,9 +1203,9 @@ def _doctor_reindex_embeddings() -> None:
         mismatched = 0
         for row in rows:
             existing_dim = None
-            if row["embedding"]:
+            if row["content_embedding"]:
                 try:
-                    existing_dim = len(bytes_to_vec(row["embedding"]))
+                    existing_dim = len(bytes_to_vec(row["content_embedding"]))
                 except Exception:
                     existing_dim = None
             if existing_dim == target_dim and existing_dim is not None:
@@ -1088,7 +1217,7 @@ def _doctor_reindex_embeddings() -> None:
                 vec = provider.embed_one(row["content"])
                 blob = vec_to_bytes(vec)
                 storage._conn.execute(
-                    "UPDATE fragments SET embedding = ? WHERE id = ?",
+                    "UPDATE fragments SET content_embedding = ? WHERE id = ?",
                     (blob, row["id"]),
                 )
                 reindexed += 1
