@@ -1172,6 +1172,45 @@ def _doctor_reingest() -> None:
                  prune=True, reset=False, dry_run=False, quiet=False)
 
 
+def _doctor_obsidian_sync() -> None:
+    """Iter 36: force an immediate Obsidian vault sync.
+
+    Runs against the local DB directly — no daemon roundtrip — so it works
+    even when the daemon isn't running. Reports the SyncResult to the
+    console so the user can see exactly what was written.
+    """
+    from . import ui
+    from .config import get_config
+    from .obsidian_sync import sync_all_scopes
+    from .storage import Storage
+
+    cfg = get_config()
+    if not cfg.obsidian_vault_path:
+        ui.section("Obsidian sync")
+        ui.blank()
+        ui.step("Vault path not configured", state="err",
+                detail="Set with: wevex config set obsidian_vault_path "
+                       "~/Documents/your-vault")
+        return
+
+    storage = Storage(cfg.db_path)
+    try:
+        ui.section(f"Obsidian sync → {cfg.obsidian_vault_path}")
+        ui.blank()
+        result = sync_all_scopes(storage, cfg)
+        if result.errors:
+            for err in result.errors:
+                ui.step("Sync error", state="err", detail=err)
+        state_word = "wrote" if result.notes_written else "no changes —"
+        ui.step(
+            f"Sync complete: {state_word} {result.notes_written} notes",
+            state="ok",
+            detail=result.summary(),
+        )
+    finally:
+        storage.close()
+
+
 def _doctor_reindex_embeddings() -> None:
     """Iter 32: re-embed every fragment under the active provider.
 
@@ -2434,8 +2473,11 @@ def briefing(scope: Optional[str], since_arg: Optional[str], output_json: bool) 
               help="Re-embed every fragment under the active provider — "
                    "fixes legacy fragments that return cos=0 after an "
                    "embedding-provider change.")
+@click.option("--obsidian-sync", "do_obsidian_sync", is_flag=True, default=False,
+              help="Force an immediate Obsidian vault sync. Requires "
+                   "obsidian_vault_path to be set in config.")
 def doctor(show_perf: bool, do_clean: bool, do_reingest: bool,
-           do_reindex_embeddings: bool) -> None:
+           do_reindex_embeddings: bool, do_obsidian_sync: bool) -> None:
     """Deep diagnostic: daemon, scopes, fragments, chunks, value distribution.
 
     Subsumes (per ADR-002) the old `daemon status`, `daemon logs`, `events`
@@ -2464,6 +2506,9 @@ def doctor(show_perf: bool, do_clean: bool, do_reingest: bool,
         return
     if do_reindex_embeddings:
         _doctor_reindex_embeddings()
+        return
+    if do_obsidian_sync:
+        _doctor_obsidian_sync()
         return
     import shutil
     from . import ui

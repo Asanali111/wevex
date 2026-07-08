@@ -71,7 +71,7 @@ ADR_CONFIDENCE = 0.92
 # ---------------------------------------------------------------------------
 
 
-def scan_docs(repo: Path) -> list[ScannedFact]:
+def scan_docs(repo: Path, cfg=None) -> list[ScannedFact]:
     """Scan a project's markdown documentation and return ScannedFact list.
 
     Discovery patterns (all relative to ``repo``):
@@ -84,6 +84,11 @@ def scan_docs(repo: Path) -> list[ScannedFact]:
         ``architecture/**/*.md``
       - ``.wevex/docs/**/*.md`` (project-specific overrides)
 
+    When ``cfg`` is provided AND ``cfg.obsidian_vault_path`` is set, files
+    living under ``{vault}/{sync_folder}/`` are excluded from the result —
+    iter 36 inflation defense, layer 2. Layer 1 (header sentinel check in
+    ``_process_file``) catches notes when ``cfg`` is unavailable.
+
     Returns ``[]`` when the directory has no recognizable docs (or doesn't
     exist).
     """
@@ -92,7 +97,7 @@ def scan_docs(repo: Path) -> list[ScannedFact]:
         return []
 
     ignored = _load_gitignore_patterns(repo)
-    paths = _discover_doc_paths(repo, ignored)
+    paths = _discover_doc_paths(repo, ignored, cfg=cfg)
     if not paths:
         return []
 
@@ -141,8 +146,23 @@ _GLOB_PATTERNS: tuple[str, ...] = (
 )
 
 
-def _discover_doc_paths(repo: Path, ignored: set[str]) -> list[Path]:
-    """Return a sorted, deduped list of doc paths under ``repo``."""
+def _discover_doc_paths(repo: Path, ignored: set[str], *, cfg=None) -> list[Path]:
+    """Return a sorted, deduped list of doc paths under ``repo``.
+
+    Iter 36: when ``cfg`` carries an ``obsidian_vault_path``, files under
+    ``{vault}/{sync_folder}/`` are excluded so our own auto-generated
+    Obsidian notes never feed back into the fragment store.
+    """
+    # Late import to keep docs_watcher importable in tests that don't load
+    # the full wevex package state.
+    _is_sync_output = None
+    if cfg is not None and getattr(cfg, "obsidian_vault_path", ""):
+        try:
+            from .obsidian_sync import is_obsidian_sync_output
+            _is_sync_output = is_obsidian_sync_output
+        except Exception:
+            _is_sync_output = None
+
     seen: set[Path] = set()
     for pattern in _GLOB_PATTERNS:
         for hit in repo.glob(pattern):
@@ -156,6 +176,8 @@ def _discover_doc_paths(repo: Path, ignored: set[str]) -> list[Path]:
                 if hit.stat().st_size > MAX_FILE_BYTES:
                     continue
             except OSError:
+                continue
+            if _is_sync_output is not None and _is_sync_output(hit, cfg):
                 continue
             seen.add(hit.resolve())
     return sorted(seen, key=lambda p: str(p.relative_to(repo)))

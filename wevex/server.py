@@ -141,6 +141,12 @@ async def lifespan(app: FastAPI):
     task7 = asyncio.create_task(_value_decay_loop(
         cfg.db_path, cfg.value_decay_interval,
     ))
+    # Iter 36: Obsidian sync. Renders fragments as browseable markdown
+    # notes inside the user's configured vault. No-op when
+    # cfg.obsidian_vault_path is empty (the default).
+    task8 = asyncio.create_task(_obsidian_sync_loop(
+        cfg.db_path, cfg, cfg.obsidian_sync_interval,
+    ))
 
     # Common setup for the two passive watchers — both need their own SQLite
     # handle per poll and the local-user identity.
@@ -214,6 +220,7 @@ async def lifespan(app: FastAPI):
     task5.cancel()
     task6.cancel()
     task7.cancel()
+    task8.cancel()
     warmup_task.cancel()
     for w in (git_watcher, transcript_watcher):
         if w is not None:
@@ -597,7 +604,7 @@ async def _passive_scan_loop(db_path: str, cfg, provider, interval: int) -> None
                             scope_id=scope_obj.id, owner_id=owner.id,
                             source_tool="code-scanner",
                         )
-                    doc_facts = scan_docs(root)
+                    doc_facts = scan_docs(root, cfg=cfg)
                     if doc_facts:
                         promote_scanned_facts(
                             doc_facts, storage=sweep_storage, provider=provider,
@@ -728,6 +735,44 @@ async def _value_decay_loop(db_path: str, interval: int) -> None:
                     )
             except Exception:
                 logger.warning("value_decay loop error", exc_info=True)
+    finally:
+        if sweep_storage is not None:
+            try:
+                sweep_storage.close()
+            except Exception:
+                pass
+
+
+async def _obsidian_sync_loop(db_path: str, cfg, interval: int) -> None:
+    """Iter 36: render Wevex fragments as Obsidian notes on a fixed interval.
+
+    No-op (returns immediately each sweep) when ``cfg.obsidian_vault_path``
+    is unset or the path isn't a vault. The 30 s initial delay matches
+    ``_agents_md_sync_loop``'s pattern of letting the daemon fully boot
+    before doing project-walk work. Long-lived Storage handle across sweeps,
+    same as the other loops.
+
+    Failures are logged and the loop continues — a misconfigured vault or
+    a transient filesystem error must never wedge the daemon.
+    """
+    from .obsidian_sync import sync_all_scopes
+    await asyncio.sleep(min(interval, 30))
+    sweep_storage: Optional[Storage] = None
+    try:
+        try:
+            sweep_storage = Storage(db_path)
+        except Exception as e:
+            logger.warning("obsidian_sync: open storage failed: %s", e)
+            return
+        while True:
+            if cfg.obsidian_vault_path:
+                try:
+                    result = sync_all_scopes(sweep_storage, cfg)
+                    if result.notes_written or result.notes_archived or result.notes_orphaned:
+                        logger.info("obsidian_sync: %s", result.summary())
+                except Exception:
+                    logger.exception("obsidian_sync sweep failed")
+            await asyncio.sleep(interval)
     finally:
         if sweep_storage is not None:
             try:

@@ -78,6 +78,17 @@ DEFAULTS: dict[str, Any] = {
     # of real usage materially re-ranks. Override via env var if you want
     # faster feedback during testing.
     "value_decay_interval": 21600,  # 6 hours
+    # Iter 36: Obsidian sync. Empty obsidian_vault_path = disabled (default).
+    # When set, the daemon renders each scope's fragments as browseable
+    # markdown notes inside {vault}/{sync_folder}/ on a fixed interval.
+    # Pure Python, no LLM calls. The 0.55 floor was calibrated against the
+    # live store: explicit decision fragments cluster at 0.60–0.80 while
+    # transcript-extracted noise floors at 0.40, so 0.55 cuts the populations
+    # cleanly. Adjust if your value distribution differs.
+    "obsidian_vault_path": "",
+    "obsidian_sync_folder": "Wevex",
+    "obsidian_sync_interval": 300,         # 5 minutes
+    "obsidian_decision_value_floor": 0.55,
 }
 
 
@@ -118,6 +129,10 @@ class WevexConfig:
         self.passive_scan_interval: int = int(merged["passive_scan_interval"])
         self.embedding_idle_check_interval: int = int(merged["embedding_idle_check_interval"])
         self.value_decay_interval: int = int(merged["value_decay_interval"])
+        self.obsidian_vault_path: str = str(merged["obsidian_vault_path"]).strip()
+        self.obsidian_sync_folder: str = str(merged["obsidian_sync_folder"]).strip() or "Wevex"
+        self.obsidian_sync_interval: int = int(merged["obsidian_sync_interval"])
+        self.obsidian_decision_value_floor: float = float(merged["obsidian_decision_value_floor"])
         # Drop legacy embedding_dimension if it crept in — dimension is
         # now read from the provider class so a stale 768 can't silently
         # zero out 384-dim fastembed vectors.

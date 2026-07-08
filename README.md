@@ -388,6 +388,32 @@ Verify against your own DB with `wevex doctor --perf`.
 
 ---
 
+## Obsidian sync
+
+Optionally, the daemon can render your fragment store as browseable
+markdown notes inside an Obsidian vault — decisions become one note
+each, other types roll up into per-scope aggregate notes
+(`State.md`, `Facts.md`, …) with a `00_Index.md` per scope. The vault
+is a **read-only projection** of the store: Wevex writes notes, never
+reads them back, and your own notes are preserved inside the
+`<!-- @user -->` block across re-syncs.
+
+```bash
+# Point Wevex at your vault (empty = disabled, the default):
+wevex config set obsidian_vault_path ~/Documents/obsidian
+
+# Force an immediate sync (otherwise the daemon syncs every 5 minutes):
+wevex doctor --obsidian-sync
+```
+
+Notes land under `{vault}/Wevex/{scope}/`. Low-value transcript noise is
+filtered by a value floor (`obsidian_decision_value_floor`, default 0.55);
+the sync folder is excluded from doc ingestion so the daemon can't eat
+its own output. Knobs: `obsidian_sync_folder` (default `Wevex`),
+`obsidian_sync_interval` (default 300 s).
+
+---
+
 ## REST API
 
 ```
