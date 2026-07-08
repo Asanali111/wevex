@@ -1157,12 +1157,19 @@ def _doctor_clean() -> None:
 
 def _doctor_reingest() -> None:
     """ADR-002: replace `wevex ingest .` invocation. Delegates to the
-    existing ingest handler with the conservative defaults a re-ingest
-    needs (no --reset, no --prune)."""
+    existing ingest handler.
+
+    ``prune=True``: a "force full re-index" must mirror the current tree, so
+    chunks for files that no longer exist — e.g. after a ``skein`` → ``wevex``
+    directory rename — are evicted instead of lingering as dead ``source_path``
+    references in ``search_code`` results. (With ``prune=False`` the rename
+    left 488 dead ``skein/`` chunks that no reingest could clear.)
+    ``reset=False`` keeps it an incremental refresh: unchanged chunks skip
+    re-embedding, only vanished paths are pruned."""
     _ingest_impl(path=".", scope=None, source_root=None,
                  chunk_lines=80, overlap_lines=10, include_exts=None,
                  extra_excludes=(), max_bytes=None,
-                 prune=False, reset=False, dry_run=False, quiet=False)
+                 prune=True, reset=False, dry_run=False, quiet=False)
 
 
 def _doctor_reindex_embeddings() -> None:

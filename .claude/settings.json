@@ -7,7 +7,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "WEVEX_SCOPE=project:ameliomar /usr/local/bin/wevex hook session-start"
+            "command": "WEVEX_SCOPE=project:ameliomar /Users/ameliomar/.local/bin/wevex hook session-start"
           }
         ]
       }
@@ -19,7 +19,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "WEVEX_SCOPE=project:ameliomar /usr/local/bin/wevex hook user-prompt-submit"
+            "command": "WEVEX_SCOPE=project:ameliomar /Users/ameliomar/.local/bin/wevex hook user-prompt-submit"
           }
         ]
       }
@@ -31,7 +31,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "WEVEX_SCOPE=project:ameliomar /usr/local/bin/wevex hook stop"
+            "command": "WEVEX_SCOPE=project:ameliomar /Users/ameliomar/.local/bin/wevex hook stop"
           }
         ]
       }
@@ -43,7 +43,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "WEVEX_SCOPE=project:ameliomar /usr/local/bin/wevex hook post-tool-use"
+            "command": "WEVEX_SCOPE=project:ameliomar /Users/ameliomar/.local/bin/wevex hook post-tool-use"
           }
         ]
       }

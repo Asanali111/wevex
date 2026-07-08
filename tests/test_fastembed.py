@@ -144,3 +144,86 @@ def test_peek_embedding_dimension_returns_stored_dim(tmp_path) -> None:
         (fake_bytes, frag.id),
     )
     assert st.peek_embedding_dimension() == fake_dim
+
+
+def test_peek_embedding_dimension_ignores_stale_fragments(tmp_path) -> None:
+    """Retired (is_stale=1) fragments may still carry legacy-provider vectors
+    of a different dimension. peek must ignore them so the daemon's startup
+    mismatch check doesn't fire a false alarm about embeddings recall never
+    returns (the iter-23 check sampled stale gemini 768-dim vectors)."""
+    import struct
+
+    from wevex.models import FragmentCreate, IdentityCreate, ScopeCreate
+
+    st = Storage(str(tmp_path / "wevex.db"))
+    ident = st.get_or_create_identity(
+        IdentityCreate(handle="user:stale-test", type="user", name="stale-test"),
+    )
+    scope = st.create_scope(
+        ScopeCreate(handle="project:stale", type="project", name="stale", owner_id=ident.id),
+    )
+
+    # Only a retired fragment with a 768-dim legacy vector exists ->
+    # nothing searchable, so peek reports None (no warning).
+    stale = st.create_fragment(FragmentCreate(
+        type="fact", content="legacy", scope_id=scope.id, owner_id=ident.id,
+    ))
+    st._conn.execute(
+        "UPDATE fragments SET content_embedding = ?, is_stale = 1 WHERE id = ?",
+        (struct.pack("768f", *(0.0 for _ in range(768))), stale.id),
+    )
+    assert st.peek_embedding_dimension() is None
+
+    # Add a live 96-dim fragment -> peek reports the live dim, never the
+    # stale 768.
+    live = st.create_fragment(FragmentCreate(
+        type="fact", content="current", scope_id=scope.id, owner_id=ident.id,
+    ))
+    st._conn.execute(
+        "UPDATE fragments SET content_embedding = ? WHERE id = ?",
+        (struct.pack("96f", *(0.0 for _ in range(96))), live.id),
+    )
+    assert st.peek_embedding_dimension() == 96
+
+
+def test_doctor_reindex_uses_content_embedding_column(tmp_path, monkeypatch) -> None:
+    """Antibody: _doctor_reindex_embeddings must SELECT/UPDATE the real column
+    ``content_embedding``. A regression to a bare ``embedding`` raises
+    ``OperationalError: no such column`` — which previously shipped under a
+    green suite. Seeds a wrong-dimension vector to force the re-embed UPDATE."""
+    import struct
+    from types import SimpleNamespace
+
+    from wevex import cli as cli_mod
+    from wevex.embeddings import get_provider
+    from wevex.models import FragmentCreate, IdentityCreate, ScopeCreate
+
+    db = str(tmp_path / "wevex.db")
+    st = Storage(db)
+    ident = st.get_or_create_identity(
+        IdentityCreate(handle="user:rx", type="user", name="rx"),
+    )
+    scope = st.create_scope(
+        ScopeCreate(handle="project:rx", type="project", name="rx", owner_id=ident.id),
+    )
+    frag = st.create_fragment(FragmentCreate(
+        type="fact", content="reindex me", scope_id=scope.id, owner_id=ident.id,
+    ))
+    # Seed a 384-dim vector; the hash provider is 768-dim, so this row is
+    # dimension-mismatched and must be re-embedded (exercises the UPDATE path).
+    st._conn.execute(
+        "UPDATE fragments SET content_embedding = ? WHERE id = ?",
+        (struct.pack("384f", *(0.0 for _ in range(384))), frag.id),
+    )
+    st._conn.commit()
+    del st
+
+    fake_cfg = SimpleNamespace(db_path=db, embedding_provider="hash")
+    monkeypatch.setattr("wevex.config.get_config", lambda: fake_cfg)
+
+    # Must not raise (would raise OperationalError if the column ref regressed).
+    cli_mod._doctor_reindex_embeddings()
+
+    st2 = Storage(db)
+    # Re-embedded to the hash provider's 768-dim vector.
+    assert st2.peek_embedding_dimension() == get_provider("hash").dimension == 768

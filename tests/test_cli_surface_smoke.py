@@ -60,6 +60,23 @@ def test_doctor_has_clean_and_reingest_flags() -> None:
     assert "ingest" in out                   # --reingest replaces ingest
 
 
+def test_doctor_reingest_prunes_vanished_paths(monkeypatch) -> None:
+    """`doctor --reingest` must run with prune=True.
+
+    A "force full re-index" has to mirror the current tree — chunks for files
+    that no longer exist (e.g. after the wevex -> wevex directory rename) must
+    be evicted, else dead source_path references linger in search_code forever
+    (the bug: prune=False left 488 dead wevex/ chunks no reingest could clear).
+    """
+    from wevex import cli as cli_mod
+
+    captured: dict = {}
+    monkeypatch.setattr(cli_mod, "_ingest_impl", lambda **kw: captured.update(kw))
+    cli_mod._doctor_reingest()
+    assert captured["prune"] is True
+    assert captured["reset"] is False  # still incremental, not a full wipe
+
+
 def test_briefing_has_since_flag() -> None:
     out = _help("briefing")
     assert "--since" in out

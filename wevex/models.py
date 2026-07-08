@@ -11,6 +11,8 @@ from typing import Any, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from . import __version__
+
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -410,7 +412,7 @@ class RecallResponse(BaseModel):
 
 class HealthResponse(BaseModel):
     status: str = "ok"
-    version: str = "0.1.0"
+    version: str = __version__
     db_path: str = ""
     fragment_count: int = 0
     scope_count: int = 0

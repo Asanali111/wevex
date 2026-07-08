@@ -53,3 +53,6 @@ Thumbs.db
 
 # Website moved to ~/Documents/skein-website/ for separate hosting (iter 20.1)
 website/
+
+# Per-user scope pin (machine-local)
+.wevex/

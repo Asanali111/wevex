@@ -21,6 +21,7 @@ from typing import Optional
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from . import __version__
 from .config import WevexConfig, get_config
 from .dependencies import set_provider, set_storage
 from .embeddings import get_provider
@@ -235,7 +236,7 @@ def create_app(cfg: Optional[WevexConfig] = None) -> FastAPI:
             "Connects Claude Code, Cursor, Codex, Gemini CLI, Antigravity, "
             "Copilot, VS Code, and opencode to shared, typed context."
         ),
-        version="0.1.0",
+        version=__version__,
         lifespan=lifespan,
         docs_url="/docs",
         redoc_url="/redoc",

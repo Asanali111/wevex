@@ -110,7 +110,10 @@ def test_project_briefing_shape(seeded_storage: Storage) -> None:
     assert isinstance(out["embedding_provider"], str)
 
     assert isinstance(out["daemon"], dict)
-    assert out["daemon"]["version"] == "0.1.0"
+    # Version is sourced from wevex.__version__ (the package single source of
+    # truth), not a hardcoded literal — guards against the 0.1.0 drift bug.
+    from wevex import __version__
+    assert out["daemon"]["version"] == __version__
     assert isinstance(out["daemon"]["uptime_seconds"], int)
     assert "db_path" in out["daemon"]
 

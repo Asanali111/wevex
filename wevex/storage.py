@@ -780,16 +780,20 @@ class Storage:
         ).fetchone()[0]
 
     def peek_embedding_dimension(self) -> Optional[int]:
-        """Return the dimension of the first non-null embedding in the DB, or None.
+        """Return the dimension of the first non-null *live* embedding, or None.
 
         Used at daemon startup (iter 23) to detect a provider/storage mismatch:
         if the active embedding provider's dimension differs from what's
         stored, recall results will be nonsense until `wevex ingest . --reset`.
         Stored as raw float32 bytes, so dimension = len(bytes) / 4.
+
+        Only samples ``is_stale = 0`` fragments: retired fragments may still
+        carry legacy-provider vectors (e.g. gemini 768/3072-dim) but are never
+        returned by recall, so they must not trigger a false mismatch warning.
         """
         row = self._conn.execute(
             "SELECT content_embedding FROM fragments "
-            "WHERE content_embedding IS NOT NULL LIMIT 1"
+            "WHERE content_embedding IS NOT NULL AND is_stale = 0 LIMIT 1"
         ).fetchone()
         if row is None or row[0] is None:
             return None

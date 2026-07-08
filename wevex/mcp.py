@@ -49,6 +49,8 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 
+from . import __version__
+
 logger = logging.getLogger("wevex.mcp")
 
 # MCP protocol version we advertise
@@ -307,7 +309,7 @@ def _client_name_for_request(request: Request, storage: Any) -> str:
 def _handle_initialize(params: dict, storage: Any) -> dict:
     return {
         "protocolVersion": MCP_PROTOCOL_VERSION,
-        "serverInfo": {"name": "wevex", "version": "0.1.0"},
+        "serverInfo": {"name": "wevex", "version": __version__},
         "capabilities": {
             "tools": {"listChanged": False},
             "resources": {"listChanged": False, "subscribe": False},
@@ -836,7 +838,7 @@ def build_briefing(storage: Any, scope_handle: str) -> dict[str, Any]:
         "active_inbox_count": active_inbox_count,
         "embedding_provider": cfg.embedding_provider,
         "daemon": {
-            "version": "0.1.0",
+            "version": __version__,
             "uptime_seconds": get_daemon_uptime_seconds(),
             "db_path": storage.db_path,
         },
